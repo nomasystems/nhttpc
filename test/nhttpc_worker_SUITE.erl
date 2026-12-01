@@ -155,8 +155,8 @@ request_worker_sub_crash_emits_worker_died(Config) ->
     MRef = monitor(process, WorkerPid),
     exit(SubPid, killed_by_test),
     receive
-        {nhttpc, Handle, {error, {worker_died, Reason}}} ->
-            ?assertEqual(killed_by_test, Reason)
+        {nhttpc, Handle, {error, Reason}} ->
+            ?assertEqual({connect_error, {worker_died, killed_by_test}}, Reason)
     after 5000 ->
         ct:fail("no worker_died")
     end,
@@ -318,8 +318,8 @@ stream_worker_sub_crash_emits_worker_died(Config) ->
     MRef = monitor(process, WorkerPid),
     exit(SubPid, killed_by_test),
     receive
-        {nhttpc, Handle, {error, {worker_died, Reason}}} ->
-            ?assertEqual(killed_by_test, Reason)
+        {nhttpc, Handle, {error, Reason}} ->
+            ?assertEqual({connect_error, {worker_died, killed_by_test}}, Reason)
     after 5000 ->
         ct:fail("no worker_died")
     end,

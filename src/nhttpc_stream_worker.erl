@@ -197,7 +197,8 @@ credit_opts(Opts) ->
 deliver_terminal(Owner, Handle, ok) ->
     Owner ! {nhttpc, Handle, {done, normal}},
     ok;
-deliver_terminal(Owner, Handle, {error, Reason}) ->
+deliver_terminal(Owner, Handle, {error, _} = Error) ->
+    {error, Reason} = nhttpc_error:wrap(Error),
     Owner ! {nhttpc, Handle, {error, Reason}},
     ok.
 
