@@ -47,6 +47,7 @@
 -define(CREDIT_PACK_BODY_SIZE, 4096).
 -define(CREDIT_PROPERTY_RUNS, 200).
 -define(CREDIT_PROPERTY_CAP, 1_000_000).
+-define(RESYNC_RACE_CLAIM, 1000).
 -define(LINEAR_CAP, 8).
 -define(LINEAR_CREDIT, 1000).
 -define(LINEAR_SMALL_BODY, 100).
@@ -263,6 +264,7 @@
     pool_h2_growth_is_bounded_by_overflow/1,
     pool_h2_reservation_is_exact/1,
     pool_h2_reservation_is_linearizable/1,
+    pool_h2_idle_resync_keeps_a_racing_claim/1,
     pool_h2_over_admission_impossible/1,
     pool_h2_cold_start_grows_on_slots/1,
     pool_h2_spread_also_honors_credit/1,
@@ -426,6 +428,7 @@ groups() ->
             pool_h2_growth_is_bounded_by_overflow,
             pool_h2_reservation_is_exact,
             pool_h2_reservation_is_linearizable,
+            pool_h2_idle_resync_keeps_a_racing_claim,
             pool_h2_over_admission_impossible,
             pool_h2_cold_start_grows_on_slots,
             pool_h2_spread_also_honors_credit,
@@ -5198,6 +5201,57 @@ pool_h2_reservation_is_linearizable(_Config) ->
     ?assertEqual([], [E || {MaxLive, _} = E <- Extremes, MaxLive > ?LINEAR_CAP]),
     ?assertEqual([], [E || {_, MinCredit} = E <- Extremes, MinCredit < 0]),
     ok.
+
+%% The idle connection rewrites its credit slot from the codec window. A
+%% checkout that claims credit after the connection found no live stream,
+%% and before the write lands, keeps its claim: the slot reads the window
+%% less the claim, not the whole window. The claim is made inside the
+%% codec window read that feeds the write, the last step before it. A
+%% second request on the same connection is served only after the
+%% rewrite returned, so the read that follows it sees the final value.
+pool_h2_idle_resync_keeps_a_racing_claim(Config) ->
+    Port = proplists:get_value(server_port, Config),
+    PoolRef = test_h2_pool_resync_race,
+    {PoolSup, MgrPid} = start_h2_pool(PoolRef, Port, #{size => 1, max_overflow => 0}),
+    [ConnPid] = mgr_conn_pids(MgrPid),
+    Slots = conn_slots(pool_conn_ets(PoolRef), ConnPid),
+    ?assertEqual(?CREDIT_WINDOW, wait_for_credit(Slots, ?CREDIT_WINDOW, 5000)),
+    Parent = self(),
+    Armed = atomics:new(1, []),
+    ok = meck:new(nhttp_h2, [no_link, passthrough]),
+    try
+        ok = meck:expect(nhttp_h2, connection_send_window, fun(H2Conn) ->
+            Window = meck:passthrough([H2Conn]),
+            ok = claim_once(Armed, Slots, Window, Parent),
+            Window
+        end),
+        Url = url(Port, <<"/echo">>),
+        {ok, #{status := 200}} = nhttpc:get(Url, #{via => {pool, PoolRef}}),
+        Window =
+            receive
+                {claimed_during_resync, W} -> W
+            after 5000 -> ct:fail(no_idle_resync)
+            end,
+        {ok, #{status := 200}} = nhttpc:get(Url, #{via => {pool, PoolRef}}),
+        ?assertEqual(Window - ?RESYNC_RACE_CLAIM, nhttpc_stream_slots:credit(Slots))
+    after
+        meck:unload(nhttp_h2)
+    end,
+    ok = nhttpc_stream_slots:release(Slots),
+    ok = nhttpc_stream_slots:refund_credit(Slots, ?RESYNC_RACE_CLAIM),
+    stop_h2_pool(PoolSup),
+    ok.
+
+-spec claim_once(atomics:atomics_ref(), nhttpc_stream_slots:slots(), integer(), pid()) -> ok.
+claim_once(Armed, Slots, Window, Parent) ->
+    case atomics:compare_exchange(Armed, 1, 0, 1) of
+        ok ->
+            ok = nhttpc_stream_slots:reserve(Slots, ?RESYNC_RACE_CLAIM),
+            Parent ! {claimed_during_resync, Window},
+            ok;
+        1 ->
+            ok
+    end.
 
 -spec read_extremes(nhttpc_stream_slots:slots(), {integer(), integer()}) -> {integer(), integer()}.
 read_extremes(Slots, {MaxLive, MinCredit}) ->

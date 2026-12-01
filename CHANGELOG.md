@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The error events of `oneshot` `stream/2` handles and of `send/2`
   handles carry `nhttpc:error()`, the value that `await/2` gives. A body
   timeout is `{timeout, body}`, not an internal map.
+- An idle HTTP/2 connection no longer overwrites the send credit that a
+  pooled checkout claimed at the same moment. Before, the connection
+  showed credit its peer did not grant. Bodies were then admitted,
+  refused and sent to another connection, until the connection was idle
+  again.
 
 ## [1.2.0] - 2026-11-25
 

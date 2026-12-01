@@ -54,6 +54,7 @@ because a silent clamp hides it for the life of the connection.
     new/0,
     refund_credit/2,
     release/1,
+    replace_credit/3,
     reserve/1,
     reserve/2,
     reserve_credit/2,
@@ -243,15 +244,27 @@ set_cap(Slots, Cap) ->
 
 -doc """
 Write the unclaimed send credit outright. The connection process writes
-the peer's connection window before it reports ready, and rewrites the
-slot from the codec window whenever it is idle: with no request in
-flight and no send in its mailbox the two values are equal, and the
-write corrects any drift left by a caller that died between checkout
-and send.
+the peer's connection window here before it reports ready, when no
+checkout can reach the slot yet.
 """.
 -spec set_credit(slots(), integer()) -> ok.
 set_credit(Slots, Octets) ->
     atomics:put(Slots, ?SLOT_CREDIT, Octets).
+
+-doc """
+Replace the unclaimed send credit with `Octets` only if it still reads
+`Seen`, or answer `moved`. The connection process rewrites the slot from
+the codec window this way when it is idle. Only the connection process
+adds credit, so a value that moved since `Seen` is a checkout that
+claimed after the read, and the write must not hand that claim out a
+second time.
+""".
+-spec replace_credit(slots(), integer(), integer()) -> ok | moved.
+replace_credit(Slots, Seen, Octets) ->
+    case atomics:compare_exchange(Slots, ?SLOT_CREDIT, Seen, Octets) of
+        ok -> ok;
+        _Moved -> moved
+    end.
 
 -doc """
 The credit a connection without a send window to respect writes at
