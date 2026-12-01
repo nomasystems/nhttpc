@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `nhttpc_sse`: a pure decoder for `text/event-stream` bodies
+  (WHATWG HTML, server-sent events). It takes the `data` events of
+  `nhttpc:stream/2` and gives events, `retry` values and the last event
+  ID. `is_event_stream/1` checks the content type.
+- The `{sse_error, {event_too_large, Max}}` arm of `nhttpc:error()`.
+
 ### Fixed
 
 - The error events of `oneshot` `stream/2` handles and of `send/2`

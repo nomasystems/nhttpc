@@ -246,7 +246,7 @@ timeout_request_is_typed(_Config) ->
 %%%-----------------------------------------------------------------------------
 
 no_public_spec_returns_bare_term_error(_Config) ->
-    Modules = [nhttpc, nhttpc_cookie_jar, nhttpc_url],
+    Modules = [nhttpc, nhttpc_cookie_jar, nhttpc_sse, nhttpc_url],
     Offenders = lists:flatmap(fun audit_module/1, Modules),
     ?assertEqual([], Offenders).
 
@@ -271,6 +271,7 @@ constructor_round_trip(_Config) ->
         nhttpc_error:protocol_error(http2, {h2, internal_error}),
         nhttpc_error:redirect_error(max_redirects_exceeded),
         nhttpc_error:retries_exhausted(3, {connect_error, econnrefused}),
+        nhttpc_error:sse_error({event_too_large, 1}),
         nhttpc_error:stream_error(cancelled),
         nhttpc_error:timeout(connect),
         nhttpc_error:tls_error({tls_alert, {bad_certificate, "msg"}})
@@ -433,6 +434,7 @@ wrap_passthrough_canonical(_Config) ->
         {stream_error, cancelled},
         {body_error, {iterator, foo}},
         {cookie_jar_error, stopped},
+        {sse_error, {event_too_large, 1}},
         {file_error, enoent},
         pool_full,
         pool_closed
@@ -1069,6 +1071,7 @@ is_canonical_error({retries_exhausted, _, _}) -> true;
 is_canonical_error({stream_error, _}) -> true;
 is_canonical_error({body_error, _}) -> true;
 is_canonical_error({cookie_jar_error, _}) -> true;
+is_canonical_error({sse_error, _}) -> true;
 is_canonical_error({file_error, _}) -> true;
 is_canonical_error(pool_full) -> true;
 is_canonical_error(pool_closed) -> true;

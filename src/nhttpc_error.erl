@@ -4,7 +4,7 @@
 Canonical error taxonomy for nhttpc.
 
 Every error that crosses the public surface of `nhttpc`, `nhttpc_cookie_jar`,
-or `nhttpc_url` is shaped by this module so callers can pattern-match
+`nhttpc_sse` or `nhttpc_url` is shaped by this module so callers can pattern-match
 on `nhttpc:error/0` without destructuring upstream shapes.
 
 Two responsibilities:
@@ -38,6 +38,7 @@ values pass through unchanged.
     protocol_error/2,
     redirect_error/1,
     retries_exhausted/2,
+    sse_error/1,
     stream_error/1,
     timeout/1,
     tls_error/1
@@ -102,6 +103,11 @@ connection_closed() ->
 -spec cookie_jar_error(nhttpc:cookie_jar_reason()) -> {error, nhttpc:error()}.
 cookie_jar_error(Reason) ->
     {error, {cookie_jar_error, Reason}}.
+
+-doc "Server-sent events decoder error, from `nhttpc_sse:decode/2`.".
+-spec sse_error(nhttpc:sse_reason()) -> {error, nhttpc:error()}.
+sse_error(Reason) ->
+    {error, {sse_error, Reason}}.
 
 -doc "File operation error.".
 -spec file_error(nhttpc:file_reason()) ->
@@ -433,6 +439,8 @@ wrap_reason({stream_error, _} = E) ->
 wrap_reason({body_error, _} = E) ->
     {error, E};
 wrap_reason({cookie_jar_error, _} = E) ->
+    {error, E};
+wrap_reason({sse_error, _} = E) ->
     {error, E};
 wrap_reason({file_error, _} = E) ->
     {error, E};
