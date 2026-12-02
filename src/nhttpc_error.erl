@@ -104,11 +104,6 @@ connection_closed() ->
 cookie_jar_error(Reason) ->
     {error, {cookie_jar_error, Reason}}.
 
--doc "Server-sent events decoder error, from `nhttpc_sse:decode/2`.".
--spec sse_error(nhttpc:sse_reason()) -> {error, nhttpc:error()}.
-sse_error(Reason) ->
-    {error, {sse_error, Reason}}.
-
 -doc "File operation error.".
 -spec file_error(nhttpc:file_reason()) ->
     {error, nhttpc:error()}.
@@ -155,6 +150,11 @@ redirect_error(Reason) ->
 -spec retries_exhausted(pos_integer(), nhttpc:error()) -> {error, nhttpc:error()}.
 retries_exhausted(Attempts, LastError) ->
     {error, {retries_exhausted, Attempts, LastError}}.
+
+-doc "Server-sent events decoder error, from `nhttpc_sse:decode/2`.".
+-spec sse_error(nhttpc:sse_reason()) -> {error, nhttpc:error()}.
+sse_error(Reason) ->
+    {error, {sse_error, Reason}}.
 
 -doc "Stream-level error (HTTP/2, HTTP/3, or size cap).".
 -spec stream_error(nhttpc:stream_reason()) -> {error, nhttpc:error()}.
