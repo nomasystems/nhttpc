@@ -92,6 +92,9 @@ Above the bound, `decode/2` returns
 The bound also stops a line that has no end.
 """.
 
+%%%-----------------------------------------------------------------------------
+%% EXPORTS - API
+%%%-----------------------------------------------------------------------------
 -export([
     decode/2,
     is_event_stream/1,
@@ -100,6 +103,9 @@ The bound also stops a line that has no end.
     new/1
 ]).
 
+%%%-----------------------------------------------------------------------------
+%% TYPES
+%%%-----------------------------------------------------------------------------
 -export_type([
     decoder/0,
     event/0,
@@ -107,6 +113,15 @@ The bound also stops a line that has no end.
     opts/0
 ]).
 
+-type event() :: #{type := binary(), data := binary(), id := binary()}.
+
+-type item() :: {event, event()} | {retry, non_neg_integer()}.
+
+-type opts() :: #{max_event_size => pos_integer()}.
+
+%%%-----------------------------------------------------------------------------
+%% MACROS
+%%%-----------------------------------------------------------------------------
 -define(DEFAULT_MAX_EVENT_SIZE, 1048576).
 
 -record(decoder, {
@@ -123,24 +138,9 @@ The bound also stops a line that has no end.
 
 -opaque decoder() :: #decoder{}.
 
--type event() :: #{type := binary(), data := binary(), id := binary()}.
-
--type item() :: {event, event()} | {retry, non_neg_integer()}.
-
--type opts() :: #{max_event_size => pos_integer()}.
-
--doc "Make a decoder with the default options.".
--spec new() -> decoder().
-new() ->
-    new(#{}).
-
--doc "Make a decoder. `max_event_size` defaults to 1048576 octets.".
--spec new(opts()) -> decoder().
-new(#{max_event_size := Max}) when is_integer(Max), Max > 0 ->
-    #decoder{max = Max};
-new(Opts) when map_size(Opts) =:= 0 ->
-    #decoder{max = ?DEFAULT_MAX_EVENT_SIZE}.
-
+%%%-----------------------------------------------------------------------------
+%% API
+%%%-----------------------------------------------------------------------------
 -doc """
 Decode the next chunk of the body.
 
@@ -160,15 +160,6 @@ decode(Chunk, #decoder{stage = bom, pending = Held} = D) ->
     end.
 
 -doc """
-The last event ID: the value of the last `id` field before the last
-blank line. Send it as `last-event-id` when the client opens the stream
-again. An `id` field after the last blank line does not count.
-""".
--spec last_event_id(decoder()) -> binary().
-last_event_id(#decoder{last_id = Id}) ->
-    Id.
-
--doc """
 `true` when the `content-type` field of `Headers` is `text/event-stream`,
 with any parameters.
 """.
@@ -181,71 +172,63 @@ is_event_stream(Headers) ->
         {error, invalid_content_type} -> false
     end.
 
--spec line_end_pattern() -> binary:cp().
-line_end_pattern() ->
-    binary:compile_pattern([<<"\r">>, <<"\n">>]).
+-doc """
+The last event ID: the value of the last `id` field before the last
+blank line. Send it as `last-event-id` when the client opens the stream
+again. An `id` field after the last blank line does not count.
+""".
+-spec last_event_id(decoder()) -> binary().
+last_event_id(#decoder{last_id = Id}) ->
+    Id.
 
--spec strip_bom(binary()) -> {held, binary()} | {lines, binary()}.
-strip_bom(<<16#EF, 16#BB, 16#BF, Rest/binary>>) -> {lines, Rest};
-strip_bom(<<16#EF, 16#BB>> = Prefix) -> {held, Prefix};
-strip_bom(<<16#EF>> = Prefix) -> {held, Prefix};
-strip_bom(<<>>) -> {held, <<>>};
-strip_bom(Bin) -> {lines, Bin}.
+-doc "Make a decoder with the default options.".
+-spec new() -> decoder().
+new() ->
+    new(#{}).
 
--spec lines(binary(), decoder(), binary:cp(), [item()]) ->
-    {ok, [item()], decoder()} | {error, nhttpc:error()}.
-lines(<<$\n, Rest/binary>>, #decoder{skip_lf = true} = D, Pattern, Acc) ->
-    lines(Rest, D#decoder{skip_lf = false}, Pattern, Acc);
-lines(<<>>, D, _Pattern, Acc) ->
-    {ok, lists:reverse(Acc), D};
-lines(Bin, D, Pattern, Acc) ->
-    case binary:match(Bin, Pattern) of
-        nomatch ->
-            hold(Bin, D#decoder{skip_lf = false}, Acc);
-        {Pos, 1} ->
-            <<Part:Pos/binary, End, Rest0/binary>> = Bin,
-            #decoder{pending = Pending} = D,
-            Line = join(Pending, Part),
-            {Rest, SkipLf} = after_line_end(End, Rest0),
-            case line(Line, D#decoder{pending = <<>>, skip_lf = SkipLf}, Acc) of
-                {ok, D1, Acc1} -> lines(Rest, D1, Pattern, Acc1);
-                {error, _} = Error -> Error
-            end
-    end.
+-doc "Make a decoder. `max_event_size` defaults to 1048576 octets.".
+-spec new(opts()) -> decoder().
+new(#{max_event_size := Max}) when is_integer(Max), Max > 0 ->
+    #decoder{max = Max};
+new(Opts) when map_size(Opts) =:= 0 ->
+    #decoder{max = ?DEFAULT_MAX_EVENT_SIZE}.
 
--spec hold(binary(), decoder(), [item()]) -> {ok, [item()], decoder()} | {error, nhttpc:error()}.
-hold(Bin, #decoder{pending = Pending, data_size = DataSize, max = Max} = D, Acc) ->
-    Held = <<Pending/binary, Bin/binary>>,
-    case byte_size(Held) + DataSize > Max of
-        true -> nhttpc_error:sse_error({event_too_large, Max});
-        false -> {ok, lists:reverse(Acc), D#decoder{pending = Held}}
-    end.
-
--spec join(binary(), binary()) -> binary().
-join(<<>>, Part) -> Part;
-join(Pending, Part) -> <<Pending/binary, Part/binary>>.
-
+%%%-----------------------------------------------------------------------------
+%% INTERNAL
+%%%-----------------------------------------------------------------------------
 -spec after_line_end($\r | $\n, binary()) -> {binary(), boolean()}.
 after_line_end($\n, Rest) -> {Rest, false};
 after_line_end($\r, <<$\n, Rest/binary>>) -> {Rest, false};
 after_line_end($\r, <<>>) -> {<<>>, true};
 after_line_end($\r, Rest) -> {Rest, false}.
 
--spec line(binary(), decoder(), [item()]) -> {ok, decoder(), [item()]} | {error, nhttpc:error()}.
-line(<<>>, D, Acc) -> dispatch(D, Acc);
-line(<<"data:", Value/binary>>, D, Acc) -> field(data, drop_space(Value), D, Acc);
-line(<<"data">>, D, Acc) -> field(data, <<>>, D, Acc);
-line(<<"event:", Value/binary>>, D, Acc) -> field(event, drop_space(Value), D, Acc);
-line(<<"event">>, D, Acc) -> field(event, <<>>, D, Acc);
-line(<<"id:", Value/binary>>, D, Acc) -> field(id, drop_space(Value), D, Acc);
-line(<<"id">>, D, Acc) -> field(id, <<>>, D, Acc);
-line(<<"retry:", Value/binary>>, D, Acc) -> field(retry, drop_space(Value), D, Acc);
-line(<<"retry">>, D, Acc) -> field(retry, <<>>, D, Acc);
-line(<<_, _/binary>>, D, Acc) -> {ok, D, Acc}.
+-spec all_digits(binary()) -> boolean().
+all_digits(<<C, Rest/binary>>) when C >= $0, C =< $9 -> all_digits(Rest);
+all_digits(<<>>) -> true;
+all_digits(<<_, _/binary>>) -> false.
+
+-spec append_data(binary(), [binary() | $\n]) -> [binary() | $\n].
+append_data(Value, []) -> [Value];
+append_data(Value, Data) -> [Value, $\n | Data].
+
+-spec dispatch(decoder(), [item()]) -> {ok, decoder(), [item()]}.
+dispatch(#decoder{data = [], id = Id} = D, Acc) ->
+    {ok, D#decoder{type = <<>>, last_id = Id}, Acc};
+dispatch(#decoder{type = Type, data = Data, id = Id} = D, Acc) ->
+    Event = #{
+        type => event_type(Type),
+        data => iolist_to_binary(lists:reverse(Data)),
+        id => Id
+    },
+    {ok, D#decoder{type = <<>>, data = [], data_size = 0, last_id = Id}, [{event, Event} | Acc]}.
 
 -spec drop_space(binary()) -> binary().
 drop_space(<<$\s, Value/binary>>) -> Value;
 drop_space(Value) -> Value.
+
+-spec event_type(binary()) -> binary().
+event_type(<<>>) -> <<"message">>;
+event_type(Type) -> Type.
 
 -spec field(data | event | id | retry, binary(), decoder(), [item()]) ->
     {ok, decoder(), [item()]} | {error, nhttpc:error()}.
@@ -268,30 +251,62 @@ field(retry, Value, D, Acc) ->
         false -> {ok, D, Acc}
     end.
 
--spec append_data(binary(), [binary() | $\n]) -> [binary() | $\n].
-append_data(Value, []) -> [Value];
-append_data(Value, Data) -> [Value, $\n | Data].
+-spec hold(binary(), decoder(), [item()]) -> {ok, [item()], decoder()} | {error, nhttpc:error()}.
+hold(Bin, #decoder{pending = Pending, data_size = DataSize, max = Max} = D, Acc) ->
+    Held = <<Pending/binary, Bin/binary>>,
+    case byte_size(Held) + DataSize > Max of
+        true -> nhttpc_error:sse_error({event_too_large, Max});
+        false -> {ok, lists:reverse(Acc), D#decoder{pending = Held}}
+    end.
 
 -spec is_digits(binary()) -> boolean().
 is_digits(<<>>) -> false;
 is_digits(Value) -> all_digits(Value).
 
--spec all_digits(binary()) -> boolean().
-all_digits(<<C, Rest/binary>>) when C >= $0, C =< $9 -> all_digits(Rest);
-all_digits(<<>>) -> true;
-all_digits(<<_, _/binary>>) -> false.
+-spec join(binary(), binary()) -> binary().
+join(<<>>, Part) -> Part;
+join(Pending, Part) -> <<Pending/binary, Part/binary>>.
 
--spec dispatch(decoder(), [item()]) -> {ok, decoder(), [item()]}.
-dispatch(#decoder{data = [], id = Id} = D, Acc) ->
-    {ok, D#decoder{type = <<>>, last_id = Id}, Acc};
-dispatch(#decoder{type = Type, data = Data, id = Id} = D, Acc) ->
-    Event = #{
-        type => event_type(Type),
-        data => iolist_to_binary(lists:reverse(Data)),
-        id => Id
-    },
-    {ok, D#decoder{type = <<>>, data = [], data_size = 0, last_id = Id}, [{event, Event} | Acc]}.
+-spec line(binary(), decoder(), [item()]) -> {ok, decoder(), [item()]} | {error, nhttpc:error()}.
+line(<<>>, D, Acc) -> dispatch(D, Acc);
+line(<<"data:", Value/binary>>, D, Acc) -> field(data, drop_space(Value), D, Acc);
+line(<<"data">>, D, Acc) -> field(data, <<>>, D, Acc);
+line(<<"event:", Value/binary>>, D, Acc) -> field(event, drop_space(Value), D, Acc);
+line(<<"event">>, D, Acc) -> field(event, <<>>, D, Acc);
+line(<<"id:", Value/binary>>, D, Acc) -> field(id, drop_space(Value), D, Acc);
+line(<<"id">>, D, Acc) -> field(id, <<>>, D, Acc);
+line(<<"retry:", Value/binary>>, D, Acc) -> field(retry, drop_space(Value), D, Acc);
+line(<<"retry">>, D, Acc) -> field(retry, <<>>, D, Acc);
+line(<<_, _/binary>>, D, Acc) -> {ok, D, Acc}.
 
--spec event_type(binary()) -> binary().
-event_type(<<>>) -> <<"message">>;
-event_type(Type) -> Type.
+-spec line_end_pattern() -> binary:cp().
+line_end_pattern() ->
+    binary:compile_pattern([<<"\r">>, <<"\n">>]).
+
+-spec lines(binary(), decoder(), binary:cp(), [item()]) ->
+    {ok, [item()], decoder()} | {error, nhttpc:error()}.
+lines(<<$\n, Rest/binary>>, #decoder{skip_lf = true} = D, Pattern, Acc) ->
+    lines(Rest, D#decoder{skip_lf = false}, Pattern, Acc);
+lines(<<>>, D, _Pattern, Acc) ->
+    {ok, lists:reverse(Acc), D};
+lines(Bin, D, Pattern, Acc) ->
+    case binary:match(Bin, Pattern) of
+        nomatch ->
+            hold(Bin, D#decoder{skip_lf = false}, Acc);
+        {Pos, 1} ->
+            <<Part:Pos/binary, End, Rest0/binary>> = Bin,
+            #decoder{pending = Pending} = D,
+            Line = join(Pending, Part),
+            {Rest, SkipLf} = after_line_end(End, Rest0),
+            case line(Line, D#decoder{pending = <<>>, skip_lf = SkipLf}, Acc) of
+                {ok, D1, Acc1} -> lines(Rest, D1, Pattern, Acc1);
+                {error, _} = Error -> Error
+            end
+    end.
+
+-spec strip_bom(binary()) -> {held, binary()} | {lines, binary()}.
+strip_bom(<<16#EF, 16#BB, 16#BF, Rest/binary>>) -> {lines, Rest};
+strip_bom(<<16#EF, 16#BB>> = Prefix) -> {held, Prefix};
+strip_bom(<<16#EF>> = Prefix) -> {held, Prefix};
+strip_bom(<<>>) -> {held, <<>>};
+strip_bom(Bin) -> {lines, Bin}.
