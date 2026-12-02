@@ -133,7 +133,8 @@ The bound also stops a line that has no end.
     data_size = 0 :: non_neg_integer(),
     id = <<>> :: binary(),
     last_id = <<>> :: binary(),
-    max :: pos_integer()
+    max :: pos_integer(),
+    line_end :: binary:cp()
 }).
 
 -opaque decoder() :: #decoder{}.
@@ -149,14 +150,14 @@ decoder for the next chunk. A chunk can end at any octet, also inside a
 CRLF or inside the byte order mark.
 """.
 -spec decode(binary(), decoder()) -> {ok, [item()], decoder()} | {error, nhttpc:error()}.
-decode(Chunk, #decoder{stage = lines} = D) ->
-    lines(Chunk, D, line_end_pattern(), []);
-decode(Chunk, #decoder{stage = bom, pending = Held} = D) ->
+decode(Chunk, #decoder{stage = lines, line_end = Cp} = D) ->
+    lines(Chunk, D, Cp, []);
+decode(Chunk, #decoder{stage = bom, pending = Held, line_end = Cp} = D) ->
     case strip_bom(<<Held/binary, Chunk/binary>>) of
         {held, Prefix} ->
             {ok, [], D#decoder{pending = Prefix}};
         {lines, Bin} ->
-            lines(Bin, D#decoder{stage = lines, pending = <<>>}, line_end_pattern(), [])
+            lines(Bin, D#decoder{stage = lines, pending = <<>>}, Cp, [])
     end.
 
 -doc """
@@ -189,9 +190,9 @@ new() ->
 -doc "Make a decoder. `max_event_size` defaults to 1048576 octets.".
 -spec new(opts()) -> decoder().
 new(#{max_event_size := Max}) when is_integer(Max), Max > 0 ->
-    #decoder{max = Max};
+    #decoder{max = Max, line_end = line_end_pattern()};
 new(Opts) when map_size(Opts) =:= 0 ->
-    #decoder{max = ?DEFAULT_MAX_EVENT_SIZE}.
+    #decoder{max = ?DEFAULT_MAX_EVENT_SIZE, line_end = line_end_pattern()}.
 
 %%%-----------------------------------------------------------------------------
 %% INTERNAL
