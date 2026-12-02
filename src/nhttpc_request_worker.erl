@@ -86,7 +86,8 @@ deliver(Owner, Handle, {ok, Resp}) ->
     Owner ! {nhttpc, Handle, {response, Resp}},
     Owner ! {nhttpc, Handle, {done, normal}},
     ok;
-deliver(Owner, Handle, {error, Reason}) ->
+deliver(Owner, Handle, {error, _} = Error) ->
+    {error, Reason} = nhttpc_error:wrap(Error),
     Owner ! {nhttpc, Handle, {error, Reason}},
     ok.
 

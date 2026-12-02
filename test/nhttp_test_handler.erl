@@ -31,6 +31,7 @@
 %%%   - GET /stream/chunked - Chunked transfer encoding response
 %%%   - GET /stream/progress - Response with Content-Length for progress
 %%%   - GET /stream/gzip - Gzip compressed streamed response
+%%%   - GET /sse?events=N&interval=Ms&keepalive=Ms - Server-sent events from nhttp_sse
 %%%
 %%% Upload Endpoints (Stage F):
 %%%   - POST /upload/echo - Echo back the uploaded body and size
@@ -836,6 +837,11 @@ handle_request(#{method := get, path := <<"/close-connection", _/binary>>}, Stat
 %%% DEFAULT ENDPOINTS
 %%%-----------------------------------------------------------------------------
 
+%% GET /sse - N events from nhttp_sse, Ms apart, with a keepalive comment every Ms
+handle_request(#{method := get, path := <<"/sse", Query/binary>>}, State) ->
+    Params = sse_params(Query),
+    Producer = fun(SendChunk) -> sse_events(SendChunk, 1, Params) end,
+    {stream, nhttp_stream:producer(200, nhttp_sse:headers(), Producer), State};
 %% GET /trailers - Streaming response that ends with HTTP/2 trailers
 handle_request(#{method := get, path := <<"/trailers">>}, State) ->
     Headers = [{<<"content-type">>, <<"application/grpc">>}],
@@ -931,3 +937,62 @@ ensure_retry_table() ->
         Tid ->
             Tid
     end.
+
+-type sse_params() :: #{
+    events := non_neg_integer(),
+    interval := non_neg_integer(),
+    keepalive := non_neg_integer()
+}.
+
+-spec sse_params(binary()) -> sse_params().
+sse_params(<<"?", Query/binary>>) ->
+    Pairs = uri_string:dissect_query(Query),
+    #{
+        events => sse_param(<<"events">>, Pairs, 3),
+        interval => sse_param(<<"interval">>, Pairs, 0),
+        keepalive => sse_param(<<"keepalive">>, Pairs, 0)
+    };
+sse_params(<<>>) ->
+    sse_params(<<"?">>).
+
+-spec sse_param(binary(), [{binary(), binary() | true}], non_neg_integer()) ->
+    non_neg_integer().
+sse_param(Key, Pairs, Default) ->
+    case lists:keyfind(Key, 1, Pairs) of
+        {Key, Value} when is_binary(Value) -> binary_to_integer(Value);
+        false -> Default
+    end.
+
+-spec sse_events(nhttp_stream:send_chunk_fun(), pos_integer(), sse_params()) -> ok.
+sse_events(_SendChunk, N, #{events := Total}) when N > Total ->
+    ok;
+sse_events(SendChunk, N, #{events := Total, interval := Interval, keepalive := Keepalive} = Params) ->
+    case SendChunk(sse_event(N)) of
+        ok when N < Total ->
+            case sse_pause(SendChunk, Interval, Keepalive) of
+                ok -> sse_events(SendChunk, N + 1, Params);
+                {error, _} -> ok
+            end;
+        ok ->
+            ok;
+        {error, _} ->
+            ok
+    end.
+
+-spec sse_pause(nhttp_stream:send_chunk_fun(), integer(), non_neg_integer()) ->
+    ok | {error, closed | timeout}.
+sse_pause(_SendChunk, Left, _Keepalive) when Left =< 0 ->
+    ok;
+sse_pause(_SendChunk, Left, 0) ->
+    timer:sleep(Left);
+sse_pause(SendChunk, Left, Keepalive) ->
+    timer:sleep(min(Left, Keepalive)),
+    case SendChunk(<<": keepalive\n">>) of
+        ok -> sse_pause(SendChunk, Left - Keepalive, Keepalive);
+        {error, _} = Error -> Error
+    end.
+
+-spec sse_event(pos_integer()) -> iolist().
+sse_event(N) ->
+    Id = integer_to_binary(N),
+    [nhttp_sse:id(Id), nhttp_sse:event(<<"tick">>, <<"event ", Id/binary, "\nsecond line">>)].

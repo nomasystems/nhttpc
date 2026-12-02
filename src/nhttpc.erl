@@ -496,6 +496,7 @@ credential-bearing headers by default.
     | {stream_error,      stream_reason()}
     | {body_error,        body_reason()}
     | {cookie_jar_error,  cookie_jar_reason()}
+    | {sse_error,         sse_reason()}
     | {file_error,        file:posix() | badarg | terminated | system_limit}
     | pool_full
     | pool_closed.
@@ -750,6 +751,7 @@ init([]) ->
     response/0,
     retry_condition/0,
     retry_opts/0,
+    sse_reason/0,
     stop_opts/0,
     stream_reason/0,
     stream_selection/0,
@@ -989,6 +991,7 @@ HTTP/1.1 checkout is exclusive and ignores this option.
     | {stream_error, stream_reason()}
     | {body_error, body_reason()}
     | {cookie_jar_error, cookie_jar_reason()}
+    | {sse_error, sse_reason()}
     | {file_error, file_reason()}
     | pool_full
     | pool_closed.
@@ -1029,6 +1032,8 @@ HTTP/1.1 checkout is exclusive and ignores this option.
     stopped
     | persist_timeout
     | {file, file:posix()}.
+
+-type sse_reason() :: {event_too_large, pos_integer()}.
 
 -type file_reason() :: file:posix() | badarg | terminated | system_limit.
 

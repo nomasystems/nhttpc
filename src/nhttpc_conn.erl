@@ -2189,14 +2189,27 @@ mailbox can hold that send: in both cases the slot is short by a claim
 the codec has not seen, and a write from the codec window would hand
 that claim out a second time. The write waits for the next idle moment
 instead.
+
+A checkout can claim a slot and credit after the live count reads zero.
+The credit is read before the live count, and the write replaces only
+that value, so a claim made after the read leaves the slot as it is
+until the next idle moment.
 """.
 -spec resync_send_credit(#conn_data{}) -> ok.
 resync_send_credit(#conn_data{protocol = http2, stream_slots = Slots, h2_conn = H2Conn} = Data) when
     Slots =/= undefined
 ->
+    Seen = nhttpc_stream_slots:credit(Slots),
     case {reserved_streams(Data), erlang:process_info(self(), message_queue_len)} of
         {0, {message_queue_len, 0}} ->
-            nhttpc_stream_slots:set_credit(Slots, nhttp_h2:connection_send_window(H2Conn));
+            case
+                nhttpc_stream_slots:replace_credit(
+                    Slots, Seen, nhttp_h2:connection_send_window(H2Conn)
+                )
+            of
+                ok -> ok;
+                moved -> ok
+            end;
         {_Reserved, {message_queue_len, _Pending}} ->
             ok
     end;
