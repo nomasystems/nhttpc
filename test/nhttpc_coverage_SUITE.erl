@@ -114,7 +114,9 @@
 -export([
     h3_poolless_get/1,
     h3_poolless_post/1,
-    h3_poolless_streaming_upload/1
+    h3_poolless_streaming_upload/1,
+    h3_poolless_large_data_frames/1,
+    h3_poolless_body_above_limit_gets_413/1
 ]).
 
 %% Pool idle timeout integration
@@ -209,7 +211,9 @@ groups() ->
         {h3_poolless, [sequence], [
             h3_poolless_get,
             h3_poolless_post,
-            h3_poolless_streaming_upload
+            h3_poolless_streaming_upload,
+            h3_poolless_large_data_frames,
+            h3_poolless_body_above_limit_gets_413
         ]},
         {pool_idle, [sequence], [
             pool_idle_close_notification,
@@ -1080,6 +1084,43 @@ h3_poolless_streaming_upload(Config) ->
     ?assertEqual(TestContent, maps:get(body, Resp, <<>>)),
     file:delete(TestFile),
     ok.
+
+%% Every DATA frame of the response is above 16384 octets.
+h3_poolless_large_data_frames(Config) ->
+    Port = proplists:get_value(server_port, Config),
+    {ok, Resp} = nhttpc:get(h3_url(Port, <<"/stream-big">>), #{versions => [http3]}),
+    Expected = iolist_to_binary([
+        binary:copy(<<"a">>, 20000), binary:copy(<<"b">>, 20000), binary:copy(<<"c">>, 20000)
+    ]),
+    ?assertEqual(200, maps:get(status, Resp)),
+    ?assertEqual(Expected, maps:get(body, Resp, <<>>)),
+    ok.
+
+%% nhttp answers a content-length above max_body_size with 413 and
+%% STOP_SENDING(H3_NO_ERROR): a response, not an error.
+h3_poolless_body_above_limit_gets_413(Config) ->
+    {ok, ServerPid} = nhttp:start_link(test_h3_poolless_limit_server, #{
+        port => 0,
+        handler => nhttpc_h3_test_handler,
+        versions => [http3],
+        max_body_size => 1024,
+        tls => #{
+            certfile => proplists:get_value(certfile, Config),
+            keyfile => proplists:get_value(keyfile, Config)
+        }
+    }),
+    unlink(ServerPid),
+    {ok, Port} = nhttp:get_port(ServerPid),
+    Url = h3_url(Port, <<"/echo">>),
+    Result = nhttpc:post(Url, binary:copy(<<"x">>, 4096), #{versions => [http3]}),
+    ?assertMatch({ok, #{status := 413}}, Result),
+    {ok, Resp} = nhttpc:post(Url, <<"small">>, #{versions => [http3]}),
+    ?assertEqual(200, maps:get(status, Resp)),
+    nhttpc_test_server:stop(ServerPid),
+    ok.
+
+h3_url(Port, Path) ->
+    iolist_to_binary([<<"https://127.0.0.1:">>, integer_to_binary(Port), Path]).
 
 %%%-----------------------------------------------------------------------------
 %%% POOL IDLE TIMEOUT INTEGRATION TESTS

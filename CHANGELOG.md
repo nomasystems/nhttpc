@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Require `nhttp_lib` 2.3.0, which requires `nquic` 1.3.0.
+
+### Fixed
+
+- HTTP/3: a cancelled or aborted pooled request also sends STOP_SENDING
+  (RFC 9114 Section 4.1.1).
+- HTTP/3: stop server uni streams of an unknown type (RFC 9114 Section 6.2).
+- HTTP/3: close the connection on a server-initiated bidi stream
+  (RFC 9114 Section 6.1).
+
 ## [1.3.0] - 2026-12-02
 
 ### Added

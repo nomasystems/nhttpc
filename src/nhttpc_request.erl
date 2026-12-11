@@ -1579,7 +1579,9 @@ process_h3_quic_events(Ctx, H3Conn, StreamId, Timeout, MaxResponseSize, Acc, [Ev
                         end,
                     case nhttp_h3:recv(H3Conn, SId, Data, Fin) of
                         {ok, H3Events, NewH3Conn, Actions} ->
-                            case execute_h3_actions(Ctx1, Actions) of
+                            WasIgnored = nhttp_h3:stream_ignored(H3Conn, SId),
+                            Ctx1a = nhttpc_h3:stop_if_ignored(Ctx1, SId, WasIgnored, NewH3Conn),
+                            case execute_h3_actions(Ctx1a, Actions) of
                                 {ok, Ctx2} ->
                                     case
                                         handle_h3_recv_events(
@@ -1611,12 +1613,17 @@ process_h3_quic_events(Ctx, H3Conn, StreamId, Timeout, MaxResponseSize, Acc, [Ev
                     {error, {quic_error, Reason}}
             end;
         {stream_opened, SId} ->
-            Type = stream_id_type(SId),
-            case nhttp_h3:stream_opened(H3Conn, SId, Type) of
+            case nhttpc_h3:peer_stream_opened(H3Conn, SId) of
                 {ok, NewH3Conn} ->
                     process_h3_quic_events(
                         Ctx, NewH3Conn, StreamId, Timeout, MaxResponseSize, Acc, Rest
                     );
+                {error, {connection_error, Code, _Msg} = Reason} ->
+                    CloseOpts = #{
+                        scope => application, error_code => nhttpc_h3:h3_error_to_code(Code)
+                    },
+                    {ok, _ClosedCtx} = nquic_lib:close(Ctx, CloseOpts),
+                    nhttpc_error:from_h3(Reason);
                 {error, Reason} ->
                     {error, {http3_error, Reason}}
             end;
@@ -1671,13 +1678,6 @@ recv_h3_response_loop(Ctx, H3Conn, StreamId, Timeout, MaxResponseSize, Acc) ->
             nhttp_error:request_timeout(Timeout);
         {error, Reason, _Ctx1} ->
             {error, {quic_error, Reason}}
-    end.
-
--spec stream_id_type(non_neg_integer()) -> bidi | uni.
-stream_id_type(StreamId) ->
-    case StreamId band 2#10 of
-        0 -> bidi;
-        _ -> uni
     end.
 
 %%%-----------------------------------------------------------------------------
