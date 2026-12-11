@@ -47,6 +47,14 @@ header-to-response conversion is needed.
 ]).
 
 %%%-----------------------------------------------------------------------------
+%% EXPORTS - REQUEST BODY
+%%%-----------------------------------------------------------------------------
+-export([
+    next_body_frame/3,
+    offer_capped/4
+]).
+
+%%%-----------------------------------------------------------------------------
 %% EXPORTS - PEER STREAMS
 %%%-----------------------------------------------------------------------------
 -export([
@@ -58,13 +66,23 @@ header-to-response conversion is needed.
 %%%-----------------------------------------------------------------------------
 %% TYPES
 %%%-----------------------------------------------------------------------------
--export_type([h3_response_acc/0]).
+-export_type([h3_response_acc/0, offer/0]).
 
 -type h3_response_acc() :: #{
     response := nhttp_lib:response() | undefined,
     body_acc := [binary()],
     acc_size := non_neg_integer()
 }.
+
+-type offer() ::
+    {sent, nquic:ctx()}
+    | {partial, iodata(), nquic:ctx()}
+    | {error, nquic_error:any_reason(), nquic:ctx()}.
+
+%%%-----------------------------------------------------------------------------
+%% MACROS
+%%%-----------------------------------------------------------------------------
+-define(MAX_DATA_PAYLOAD, 16384).
 
 %%%-----------------------------------------------------------------------------
 %% REQUEST CONVERSION
@@ -264,6 +282,62 @@ execute_actions_noflush(Ctx, [{send_fin, StreamId, Data} | Rest]) ->
     end;
 execute_actions_noflush(Ctx, [{close_connection, Code, _Reason} | _Rest]) ->
     {close, Code, Ctx}.
+
+%%%-----------------------------------------------------------------------------
+%% REQUEST BODY
+%%%-----------------------------------------------------------------------------
+-doc """
+Cut the next DATA frame of a request body. The frame carries at most
+16384 octets of payload, and the last frame carries `fin`. `Rest` is the
+part of `Body` that is not cut yet. The frames are sub-binaries of
+`Body`, so the body is not copied.
+""".
+-spec next_body_frame(nhttp_h3:conn(), nhttp_lib:stream_id(), binary()) ->
+    {ok, nhttp_h3:conn(), [nhttp_h3:action()], binary()} | {error, nhttp_h3:h3_error()}.
+next_body_frame(H3Conn, StreamId, Body) ->
+    {Payload, Rest, Fin} =
+        case Body of
+            <<Head:?MAX_DATA_PAYLOAD/binary, Tail/binary>> when byte_size(Tail) > 0 ->
+                {Head, Tail, nofin};
+            _ ->
+                {Body, <<>>, fin}
+        end,
+    case nhttp_h3:send_data(H3Conn, StreamId, Payload, Fin) of
+        {ok, H3Conn1, Actions} -> {ok, H3Conn1, Actions, Rest};
+        {error, _} = Error -> Error
+    end.
+
+-doc """
+Offer one frame of `StreamId` to QUIC without a flush. nquic queues the
+first octets that the connection window, the stream window and its send
+buffer allow, and sends FIN only with the last octet of a `fin` frame. A
+flow control limit is not an error: `{partial, Tail, Ctx}` holds the
+octets that QUIC did not take. Send them after the next
+`{stream_writable, StreamId}` event, before any later frame of the
+stream.
+""".
+-spec offer_capped(nquic:ctx(), nhttp_lib:stream_id(), iodata(), nhttp_h3:fin()) -> offer().
+offer_capped(Ctx, StreamId, Frame, Fin) ->
+    Size = iolist_size(Frame),
+    case nquic_lib:send_capped_noflush(Ctx, StreamId, Frame, Fin) of
+        {ok, Size, Ctx1} -> {sent, Ctx1};
+        {ok, Queued, Ctx1} -> {partial, drop_octets(Queued, Frame), Ctx1};
+        {error, Reason, Ctx1} -> {error, Reason, Ctx1};
+        {error, Reason} -> {error, Reason, Ctx}
+    end.
+
+-spec drop_octets(non_neg_integer(), iodata()) -> iodata().
+drop_octets(0, IoData) ->
+    IoData;
+drop_octets(Count, Bin) when is_binary(Bin) ->
+    binary:part(Bin, Count, byte_size(Bin) - Count);
+drop_octets(Count, [Byte | Tail]) when is_integer(Byte) ->
+    drop_octets(Count - 1, Tail);
+drop_octets(Count, [Head | Tail]) ->
+    case iolist_size(Head) of
+        Size when Size =< Count -> drop_octets(Count - Size, Tail);
+        _ -> [drop_octets(Count, Head) | Tail]
+    end.
 
 %%%-----------------------------------------------------------------------------
 %% PEER STREAMS

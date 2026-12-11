@@ -96,6 +96,12 @@ Performance characteristics:
     max_headers_count = ?DEFAULT_MAX_HEADERS_COUNT :: pos_integer() | infinity
 }).
 
+-record(held, {
+    frames = [] :: [{iodata(), nhttp_h3:fin()}],
+    body = none :: none | binary(),
+    deadline = infinity :: integer() | infinity
+}).
+
 -record(h3_data, {
     parent :: pid(),
     pool_mgr :: pid() | undefined,
@@ -123,7 +129,8 @@ Performance characteristics:
     stream_slots :: nhttpc_stream_slots:slots() | undefined,
     gro_capable = false :: boolean(),
     gro_enabled = false :: boolean(),
-    settings_received = false :: boolean()
+    settings_received = false :: boolean(),
+    held = #{} :: #{nhttp_lib:stream_id() => #held{}}
 }).
 
 %%%-----------------------------------------------------------------------------
@@ -391,10 +398,10 @@ await_peer_settings(#h3_data{ctx = Ctx} = Data, Deadline) ->
                 {ok, [], Ctx1} ->
                     await_peer_settings(Data#h3_data{ctx = Ctx1}, Deadline);
                 {ok, QuicEvents, Ctx1} ->
-                    Ctx2 = nquic_lib:schedule_timers(Ctx1),
-                    {ok, Ctx3} = nquic_lib:flush(Ctx2),
-                    Data1 = process_quic_events(QuicEvents, Data#h3_data{ctx = Ctx3}),
-                    await_peer_settings(Data1, Deadline);
+                    #h3_data{ctx = Ctx2} =
+                        Data1 = process_quic_events(QuicEvents, Data#h3_data{ctx = Ctx1}),
+                    {ok, Ctx3} = nquic_lib:flush(nquic_lib:schedule_timers(Ctx2)),
+                    await_peer_settings(Data1#h3_data{ctx = Ctx3}, Deadline);
                 {error, _Reason, Ctx1} ->
                     Data#h3_data{ctx = Ctx1}
             end
@@ -587,11 +594,7 @@ draining_loop(#h3_data{parent = Parent, socket = Socket} = Data) ->
         {quic_timeout, Type} ->
             handle_quic_timeout(Type, Data, draining);
         check_request_timeouts ->
-            Data1 = handle_check_request_timeouts(Data),
-            case maps:size(Data1#h3_data.requests) of
-                0 -> exit(normal);
-                _ -> draining_loop(Data1)
-            end;
+            maybe_state_transition_draining(handle_check_request_timeouts(Data));
         check_idle ->
             draining_loop(Data#h3_data{idle_check_timer_ref = undefined});
         {'$call', From, {cancel, Ref}} ->
@@ -684,52 +687,21 @@ open_h3_request_noflush(
     case nquic_lib:open_stream(Ctx, #{type => bidi}) of
         {ok, StreamId, Ctx1} ->
             Headers = nhttpc_h3:request_to_h3_headers(Request, Scheme, Authority),
-            Body = maps:get(body, Request, <<>>),
-            HasBody = iolist_size(Body) > 0,
-            EndStream =
-                case HasBody of
-                    true -> nofin;
-                    false -> fin
-                end,
-            case nhttp_h3:send_headers(H3Conn, StreamId, Headers, EndStream) of
+            Body = iolist_to_binary(maps:get(body, Request, <<>>)),
+            case nhttp_h3:send_headers(H3Conn, StreamId, Headers, headers_fin(Body)) of
                 {ok, H3Conn1, HdrActions} ->
-                    case nhttpc_h3:execute_actions_noflush(Ctx1, HdrActions) of
-                        {ok, Ctx2} ->
-                            Deadline = erlang:monotonic_time(millisecond) + RequestTimeout,
-                            case HasBody of
-                                false ->
-                                    ReqSt = make_request_st(
-                                        StreamRef, CallerPid, Request, StreamId, Deadline, Opts
-                                    ),
-                                    Data1 = Data#h3_data{
-                                        ctx = Ctx2,
-                                        h3_conn = H3Conn1,
-                                        requests = Requests#{StreamRef => ReqSt},
-                                        stream_index = StreamIndex#{StreamId => StreamRef}
-                                    },
-                                    {ok, start_request_timeout_checker(Data1)};
-                                true ->
-                                    send_h3_body_noflush(
-                                        StreamRef,
-                                        StreamId,
-                                        Request,
-                                        CallerPid,
-                                        Opts,
-                                        Body,
-                                        H3Conn1,
-                                        Ctx2,
-                                        Deadline,
-                                        Data
-                                    )
-                            end;
-                        {error, Reason, Ctx2} ->
-                            ok = reject_send(StreamRef, CallerPid, {send_error, Reason}, Data),
-                            {error, Reason, Data#h3_data{ctx = Ctx2, h3_conn = H3Conn1}};
-                        {close, Code, Ctx2} ->
-                            fail_all_requests(Data, {h3_connection_error, Code}),
-                            ok = nquic_lib:shutdown(Ctx2, Code, <<>>),
-                            exit({error, {h3_connection_error, Code}})
-                    end;
+                    Deadline = erlang:monotonic_time(millisecond) + RequestTimeout,
+                    ReqSt = make_request_st(
+                        StreamRef, CallerPid, Request, StreamId, Deadline, Opts
+                    ),
+                    Data1 = Data#h3_data{
+                        ctx = Ctx1,
+                        h3_conn = H3Conn1,
+                        requests = Requests#{StreamRef => ReqSt},
+                        stream_index = StreamIndex#{StreamId => StreamRef}
+                    },
+                    Data2 = send_body(StreamId, Body, Deadline, send_actions(HdrActions, Data1)),
+                    {ok, start_request_timeout_checker(Data2)};
                 {error, Reason} ->
                     ok = reject_send(StreamRef, CallerPid, {http3_error, Reason}, Data),
                     {error, Reason, Data#h3_data{ctx = Ctx1}}
@@ -738,6 +710,10 @@ open_h3_request_noflush(
             ok = reject_send(StreamRef, CallerPid, {quic_error, Reason}, Data),
             {error, Reason, Data}
     end.
+
+-spec headers_fin(binary()) -> nhttp_h3:fin().
+headers_fin(<<>>) -> fin;
+headers_fin(_Body) -> nofin.
 
 -spec flush_ctx_after_batch(#h3_data{}) -> #h3_data{}.
 flush_ctx_after_batch(#h3_data{ctx = Ctx} = Data) ->
@@ -758,56 +734,142 @@ process_h3_batch(Batch, Data) ->
     ),
     flush_ctx_after_batch(Data1).
 
--spec send_h3_body_noflush(
-    reference(),
-    nhttp_lib:stream_id(),
-    nhttp_lib:request(),
-    pid(),
-    nhttpc_conn:send_opts(),
-    iodata(),
-    nhttp_h3:conn(),
-    nquic:ctx(),
-    integer(),
-    #h3_data{}
-) ->
-    {ok, #h3_data{}} | {error, term(), #h3_data{}}.
-send_h3_body_noflush(
-    StreamRef,
-    StreamId,
-    Request,
-    CallerPid,
-    Opts,
-    Body,
-    H3Conn,
-    Ctx,
-    Deadline,
-    #h3_data{requests = Requests, stream_index = StreamIndex} = Data
-) ->
-    case nhttp_h3:send_data(H3Conn, StreamId, Body, fin) of
-        {ok, H3Conn2, BodyActions} ->
-            case nhttpc_h3:execute_actions_noflush(Ctx, BodyActions) of
-                {ok, Ctx1} ->
-                    ReqSt = make_request_st(
-                        StreamRef, CallerPid, Request, StreamId, Deadline, Opts
-                    ),
-                    Data1 = Data#h3_data{
-                        ctx = Ctx1,
-                        h3_conn = H3Conn2,
-                        requests = Requests#{StreamRef => ReqSt},
-                        stream_index = StreamIndex#{StreamId => StreamRef}
-                    },
-                    {ok, start_request_timeout_checker(Data1)};
-                {error, Reason, Ctx2} ->
-                    ok = reject_send(StreamRef, CallerPid, {send_error, Reason}, Data),
-                    {error, Reason, Data#h3_data{ctx = Ctx2, h3_conn = H3Conn2}};
-                {close, Code, Ctx2} ->
-                    fail_all_requests(Data, {h3_connection_error, Code}),
-                    ok = nquic_lib:shutdown(Ctx2, Code, <<>>),
-                    exit({error, {h3_connection_error, Code}})
-            end;
+%%%-----------------------------------------------------------------------------
+%% HELD FRAMES
+%%%-----------------------------------------------------------------------------
+-doc """
+Send the actions of the codec. Each frame goes behind the frames that
+its stream holds, and the octets that QUIC does not take wait in the
+stream for `{stream_writable, StreamId}`. A flow control limit never
+fails a request.
+""".
+-spec send_actions([nhttp_h3:action()], #h3_data{}) -> #h3_data{}.
+send_actions([], Data) ->
+    Data;
+send_actions([{send, StreamId, Frame} | Rest], Data) ->
+    send_actions(Rest, hold_frame(StreamId, {Frame, nofin}, Data));
+send_actions([{send_fin, StreamId, Frame} | Rest], Data) ->
+    send_actions(Rest, hold_frame(StreamId, {Frame, fin}, Data));
+send_actions([{close_connection, Code, _Reason} | _Rest], #h3_data{ctx = Ctx} = Data) ->
+    fail_all_requests(Data, {h3_connection_error, Code}),
+    ok = nquic_lib:shutdown(Ctx, Code, <<>>),
+    exit({error, {h3_connection_error, Code}}).
+
+-spec hold_frame(nhttp_lib:stream_id(), {iodata(), nhttp_h3:fin()}, #h3_data{}) -> #h3_data{}.
+hold_frame(StreamId, Frame, #h3_data{held = Held} = Data) ->
+    #held{frames = Frames} = Box = maps:get(StreamId, Held, #held{}),
+    pump(StreamId, Box#held{frames = Frames ++ [Frame]}, Data).
+
+-doc """
+Give the body of a request to its stream. The body is cut into DATA
+frames as QUIC takes them, so the stream holds the body once.
+""".
+-spec send_body(nhttp_lib:stream_id(), binary(), integer(), #h3_data{}) -> #h3_data{}.
+send_body(_StreamId, <<>>, _Deadline, Data) ->
+    Data;
+send_body(StreamId, Body, Deadline, #h3_data{held = Held} = Data) ->
+    Box = maps:get(StreamId, Held, #held{}),
+    pump(StreamId, Box#held{body = Body, deadline = Deadline}, Data).
+
+-doc """
+Offer the held frames of a stream in order, then the frames cut from its
+body, until QUIC takes less than a whole frame. nquic then marks the
+stream, and `{stream_writable, StreamId}` resumes it. A stream that
+holds nothing leaves the map.
+""".
+-spec pump(nhttp_lib:stream_id(), #held{}, #h3_data{}) -> #h3_data{}.
+pump(StreamId, #held{frames = [{Frame, Fin} | Frames]} = Box, #h3_data{ctx = Ctx} = Data) ->
+    case nhttpc_h3:offer_capped(Ctx, StreamId, Frame, Fin) of
+        {sent, Ctx1} ->
+            pump(StreamId, Box#held{frames = Frames}, Data#h3_data{ctx = Ctx1});
+        {partial, Tail, Ctx1} ->
+            store_held(StreamId, Box#held{frames = [{Tail, Fin} | Frames]}, Data#h3_data{ctx = Ctx1});
+        {error, stream_closed, Ctx1} ->
+            drop_held(StreamId, Data#h3_data{ctx = Ctx1});
+        {error, Reason, Ctx1} ->
+            fail_send(StreamId, nhttpc_error:stream_error({protocol, Reason}), Data#h3_data{
+                ctx = Ctx1
+            })
+    end;
+pump(StreamId, #held{frames = [], body = none}, Data) ->
+    drop_held(StreamId, Data);
+pump(StreamId, #held{frames = [], body = Body} = Box, #h3_data{h3_conn = H3Conn} = Data) ->
+    case nhttpc_h3:next_body_frame(H3Conn, StreamId, Body) of
+        {ok, H3Conn1, Actions, Rest} ->
+            Box1 = Box#held{frames = action_frames(Actions), body = body_rest(Rest)},
+            pump(StreamId, Box1, Data#h3_data{h3_conn = H3Conn1});
         {error, Reason} ->
-            ok = reject_send(StreamRef, CallerPid, {http3_error, Reason}, Data),
-            {error, Reason, Data#h3_data{ctx = Ctx, h3_conn = H3Conn}}
+            fail_send(StreamId, nhttpc_error:from_h3(Reason), Data)
+    end.
+
+-spec action_frames([nhttp_h3:action()]) -> [{iodata(), nhttp_h3:fin()}].
+action_frames([]) -> [];
+action_frames([{send, _StreamId, Frame} | Rest]) -> [{Frame, nofin} | action_frames(Rest)];
+action_frames([{send_fin, _StreamId, Frame} | Rest]) -> [{Frame, fin} | action_frames(Rest)].
+
+-spec body_rest(binary()) -> none | binary().
+body_rest(<<>>) -> none;
+body_rest(Rest) -> Rest.
+
+-doc """
+Reset the send side of a stream that the peer reset while body octets
+wait. The request failed, so the rest of the body has no reader.
+""".
+-spec stop_held_body(nhttp_lib:stream_id(), #h3_data{}) -> #h3_data{}.
+stop_held_body(StreamId, #h3_data{held = Held} = Data) when is_map_key(StreamId, Held) ->
+    reset_stream_with_code(StreamId, h3_request_cancelled, Data);
+stop_held_body(_StreamId, Data) ->
+    Data.
+
+-spec store_held(nhttp_lib:stream_id(), #held{}, #h3_data{}) -> #h3_data{}.
+store_held(StreamId, Box, #h3_data{held = Held} = Data) ->
+    Data#h3_data{held = Held#{StreamId => Box}}.
+
+-spec drop_held(nhttp_lib:stream_id(), #h3_data{}) -> #h3_data{}.
+drop_held(StreamId, #h3_data{held = Held} = Data) ->
+    Data#h3_data{held = maps:remove(StreamId, Held)}.
+
+-doc """
+End a stream whose send failed for a reason other than flow control. A
+request stream fails only its own request. A uni stream of the client
+carries the control or a QPACK stream, so the connection cannot go on.
+""".
+-spec fail_send(nhttp_lib:stream_id(), {error, nhttpc_error:any_reason()}, #h3_data{}) ->
+    #h3_data{}.
+fail_send(StreamId, _Error, Data) when StreamId band 2#10 =:= 2#10 ->
+    close_on_connection_error(h3_internal_error, Data);
+fail_send(StreamId, Error, Data) ->
+    Data1 = drop_held(StreamId, Data),
+    case find_request_by_stream(StreamId, Data1) of
+        {ok, Ref, ReqSt} -> abort_stream(Ref, StreamId, ReqSt, Error, Data1);
+        error -> reset_stream_with_code(StreamId, h3_request_cancelled, Data1)
+    end.
+
+-doc """
+Reset the streams whose request ended before the body did and whose
+request deadline passed.
+""".
+-spec expire_held(integer(), #h3_data{}) -> #h3_data{}.
+expire_held(Now, #h3_data{held = Held} = Data) ->
+    maps:fold(
+        fun
+            (StreamId, #held{deadline = Deadline}, Acc) when
+                is_integer(Deadline), Now >= Deadline
+            ->
+                reset_stream_with_code(StreamId, h3_request_cancelled, Acc);
+            (_StreamId, #held{}, Acc) ->
+                Acc
+        end,
+        Data,
+        Held
+    ).
+
+-spec has_held_body(maps:iterator(nhttp_lib:stream_id(), #held{})) -> boolean().
+has_held_body(Iter) ->
+    case maps:next(Iter) of
+        none -> false;
+        {_StreamId, #held{deadline = infinity}, Next} -> has_held_body(Next);
+        {_StreamId, #held{}, _Next} -> true
     end.
 
 %%%-----------------------------------------------------------------------------
@@ -881,12 +943,11 @@ drain_socket(Data, Loop, RevEvents) ->
     drain_plain(Data, Loop, RevEvents).
 
 -spec finish_drain(#h3_data{}, ready | draining, [nquic_protocol:event()]) -> no_return().
-finish_drain(#h3_data{ctx = Ctx} = Data, Loop, RevEvents) ->
+finish_drain(Data, Loop, RevEvents) ->
+    #h3_data{ctx = Ctx} = Data1 = process_quic_events(lists:reverse(RevEvents), Data),
     Ctx1 = nquic_lib:schedule_timers(Ctx),
     {ok, Ctx2} = nquic_lib:flush(Ctx1),
-    Data1 = Data#h3_data{ctx = Ctx2},
-    Data2 = process_quic_events(lists:reverse(RevEvents), Data1),
-    maybe_state_transition(Data2, Loop).
+    maybe_state_transition(Data1#h3_data{ctx = Ctx2}, Loop).
 
 -spec handle_incoming_packet(
     nquic_socket:sockaddr(), binary(), undefined | pos_integer(), #h3_data{}, ready | draining
@@ -912,7 +973,7 @@ handle_quic_timeout(Type, #h3_data{ctx = Ctx} = Data, Loop) ->
         {ok, QuicEvents, Ctx1} ->
             Data1 = Data#h3_data{ctx = Ctx1},
             Data2 = process_quic_events(QuicEvents, Data1),
-            maybe_state_transition(Data2, Loop);
+            maybe_state_transition(flush_ctx_after_batch(Data2), Loop);
         {error, _Reason, Ctx1} ->
             fail_all_requests(Data#h3_data{ctx = Ctx1}, {quic_error, timeout_error}),
             exit(normal)
@@ -952,8 +1013,13 @@ process_quic_event({stream_reset, StreamId, ErrorCode}, #h3_data{h3_conn = H3Con
     {ok, H3Events, H3Conn1} = nhttp_h3:stream_reset(H3Conn, StreamId, ErrorCode),
     Data1 = Data#h3_data{h3_conn = H3Conn1},
     process_h3_events(H3Events, Data1);
-process_quic_event({stop_sending, _StreamId, _ErrorCode}, Data) ->
-    Data;
+process_quic_event({stream_writable, StreamId}, #h3_data{held = Held} = Data) ->
+    case Held of
+        #{StreamId := Box} -> pump(StreamId, Box, Data);
+        #{} -> Data
+    end;
+process_quic_event({stop_sending, StreamId, _ErrorCode}, Data) ->
+    drop_held(StreamId, Data);
 process_quic_event(connection_closed, Data) ->
     fail_all_requests(Data, connection_closed),
     notify_pool_error(Data, connection_closed),
@@ -983,18 +1049,8 @@ recv_stream_data(StreamId, Bin, Fin, #h3_data{ctx = Ctx, h3_conn = H3Conn} = Dat
     end.
 
 -spec run_codec_actions([nhttp_h3:action()], [nhttp_h3:event()], #h3_data{}) -> #h3_data{}.
-run_codec_actions(Actions, H3Events, #h3_data{ctx = Ctx} = Data) ->
-    case nhttpc_h3:execute_actions_noflush(Ctx, Actions) of
-        {ok, Ctx1} ->
-            process_h3_events(H3Events, Data#h3_data{ctx = Ctx1});
-        {error, Reason, _Ctx1} ->
-            fail_all_requests(Data, {send_error, Reason}),
-            exit({error, Reason});
-        {close, Code, Ctx1} ->
-            fail_all_requests(Data, {h3_connection_error, Code}),
-            ok = nquic_lib:shutdown(Ctx1, Code, <<>>),
-            exit({error, {h3_connection_error, Code}})
-    end.
+run_codec_actions(Actions, H3Events, Data) ->
+    process_h3_events(H3Events, send_actions(Actions, Data)).
 
 -spec fail_stream(nhttp_lib:stream_id(), nhttp_h3:h3_error_code(), #h3_data{}) -> #h3_data{}.
 fail_stream(StreamId, Code, Data) ->
@@ -1077,7 +1133,8 @@ process_h3_event({trailers, StreamId, Trailers}, Data) ->
         error ->
             Data
     end;
-process_h3_event({stream_reset, StreamId, ErrorCode}, Data) ->
+process_h3_event({stream_reset, StreamId, ErrorCode}, Data0) ->
+    Data = stop_held_body(StreamId, Data0),
     case find_request_by_stream(StreamId, Data) of
         {ok, Ref, ReqSt} ->
             send_response(
@@ -1114,26 +1171,21 @@ maybe_state_transition(Data, draining) ->
     maybe_state_transition_draining(Data).
 
 -spec maybe_state_transition_draining(#h3_data{}) -> no_return().
-maybe_state_transition_draining(#h3_data{requests = Requests} = Data) ->
-    case maps:size(Requests) of
-        0 -> exit(normal);
-        _ -> draining_loop(Data)
+maybe_state_transition_draining(Data) ->
+    case has_pending_requests(Data) of
+        false -> exit(normal);
+        true -> draining_loop(Data)
     end.
 
 -spec maybe_state_transition_ready(#h3_data{}) -> no_return().
-maybe_state_transition_ready(
-    #h3_data{requests = Requests, goaway_received = true} = Data
-) ->
-    case maps:size(Requests) of
-        0 -> exit(normal);
-        _ -> draining_loop(Data)
-    end;
-maybe_state_transition_ready(#h3_data{requests = Requests} = Data) ->
-    case maps:size(Requests) of
-        0 ->
+maybe_state_transition_ready(#h3_data{goaway_received = true} = Data) ->
+    maybe_state_transition_draining(Data);
+maybe_state_transition_ready(Data) ->
+    case has_pending_requests(Data) of
+        false ->
             Data1 = start_idle_checker(touch_activity(Data)),
             ready_loop(Data1);
-        _ ->
+        true ->
             ready_loop(Data)
     end.
 
@@ -1241,9 +1293,13 @@ find_request_by_stream(
             end
     end.
 
+-doc """
+Whether a request is open, or a request stream still sends a body after
+its response ended.
+""".
 -spec has_pending_requests(#h3_data{}) -> boolean().
-has_pending_requests(#h3_data{requests = M}) ->
-    map_size(M) > 0.
+has_pending_requests(#h3_data{requests = Requests, held = Held}) ->
+    map_size(Requests) > 0 orelse has_held_body(maps:iterator(Held)).
 
 -spec header_count_breach(nhttp_lib:headers(), pos_integer() | infinity) ->
     ok | {breach, too_many_headers}.
@@ -1330,11 +1386,13 @@ reset_request_stream(StreamId, Data) ->
 
 -doc """
 Reset the send side of `StreamId` with `Code`. A uni stream of the server
-has no send side, so its read is aborted with the same code instead.
+has no send side, so its read is aborted with the same code instead. The frames
+that the stream holds are dropped.
 """.
 -spec reset_stream_with_code(nhttp_lib:stream_id(), nhttp_h3:h3_error_code(), #h3_data{}) ->
     #h3_data{}.
-reset_stream_with_code(StreamId, Code, #h3_data{ctx = Ctx} = Data) ->
+reset_stream_with_code(StreamId, Code, Data0) ->
+    #h3_data{ctx = Ctx} = Data = drop_held(StreamId, Data0),
     case nquic_lib:reset_stream(Ctx, StreamId, nhttpc_h3:h3_error_to_code(Code)) of
         {ok, Ctx1} ->
             Data#h3_data{ctx = Ctx1};
@@ -1480,14 +1538,15 @@ handle_check_request_timeouts(#h3_data{requests = Requests} = Data) ->
         Requests
     ),
     Data1 = lists:foldl(fun expire_request/2, Data#h3_data{requests = Active}, Expired),
-    case maps:size(Active) of
-        0 ->
-            stop_request_timeout_checker(Data1);
-        _ ->
+    Data2 = expire_held(Now, Data1),
+    case has_pending_requests(Data2) of
+        false ->
+            stop_request_timeout_checker(Data2);
+        true ->
             TimerRef = erlang:send_after(
-                ?REQUEST_TIMEOUT_CHECK_INTERVAL, Data1#h3_data.self, check_request_timeouts
+                ?REQUEST_TIMEOUT_CHECK_INTERVAL, Data2#h3_data.self, check_request_timeouts
             ),
-            Data1#h3_data{request_timeout_check_ref = TimerRef}
+            Data2#h3_data{request_timeout_check_ref = TimerRef}
     end.
 
 -spec start_request_timeout_checker(#h3_data{}) -> #h3_data{}.
@@ -1649,6 +1708,7 @@ sanitize_h3_data(#h3_data{} = D) ->
         socket => is_set(D#h3_data.socket),
         h3_conn => is_set(D#h3_data.h3_conn),
         in_flight => map_size(D#h3_data.requests),
+        held_sends => map_size(D#h3_data.held),
         goaway_received => D#h3_data.goaway_received,
         last_activity => D#h3_data.last_activity,
         idle_timeout => D#h3_data.idle_timeout,

@@ -23,6 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3: a oneshot request runs in its own process and leaves no QUIC
   message in the mailbox of the caller.
 - HTTP/3: oneshot errors after connect match HTTP/1.1 and HTTP/2.
+- HTTP/3: a request body above the stream or connection window of the
+  peer on `via => {pool, _}` or `via => {conn, _}` waits for QUIC flow
+  control and no longer fails as `connect_error`. The body goes out in
+  DATA frames of 16384 octets at most.
+- HTTP/3: a response that ends before the request body does, with no
+  STOP_SENDING, reaches the caller, and the client sends the rest of
+  the body (RFC 9114 Section 4.1.2). STOP_SENDING from the peer stops
+  the body and keeps the response.
+- HTTP/3: a send that QUIC refuses for a reason other than flow control
+  fails only its request, with `{stream_error, {protocol, Reason}}`.
 
 ## [1.3.0] - 2026-12-02
 

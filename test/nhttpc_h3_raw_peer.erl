@@ -14,12 +14,20 @@ says:
   on it, and does not answer.
 - `stop_then_respond`: a request whose body is still open gets
   STOP_SENDING(H3_NO_ERROR) and then a complete 200 response.
+- `respond_early`: a request whose body is still open gets a complete 200
+  response at once, with no STOP_SENDING. The peer keeps reading the body
+  and reports its size when FIN arrives.
+- `respond_unread`: like `respond_early`, but the peer never reads the
+  body, so the stream window of the client stays closed.
+- `reset_unread`: a request whose body is still open gets
+  RESET_STREAM(H3_INTERNAL_ERROR) on the response, and the peer never
+  reads the body.
 
 The peer reports to its owner as `{nhttpc_h3_raw_peer, Peer, Report}`
 with `Report` one of `{request, StreamId, Fin}`,
 `{stop_sending, StreamId, Code}`, `{stream_reset, StreamId, Code}`,
-`{reserved_uni, StreamId}`, `{server_bidi, StreamId}` and
-`connection_closed`.
+`{reserved_uni, StreamId}`, `{server_bidi, StreamId}`,
+`{body_end, StreamId, Octets}` and `connection_closed`.
 
 `nhttp` stops an unknown uni stream, cannot open a stream of a reserved
 type or a bidi stream toward the client, and does not report what the
@@ -37,20 +45,30 @@ client sends. This peer can.
 %%%-----------------------------------------------------------------------------
 %%% TYPES
 %%%-----------------------------------------------------------------------------
--type mode() :: hold_response | reserved_uni | server_bidi | stop_then_respond.
+-type mode() ::
+    hold_response
+    | reserved_uni
+    | server_bidi
+    | stop_then_respond
+    | respond_early
+    | respond_unread
+    | reset_unread.
 
 -record(peer, {
     owner :: pid(),
     mode :: mode(),
     ctx :: nquic:ctx(),
     h3 :: nhttp_h3:conn(),
-    pending = #{} :: #{nquic:stream_id() => nquic:stream_id()}
+    pending = #{} :: #{nquic:stream_id() => nquic:stream_id()},
+    received = #{} :: #{nquic:stream_id() => non_neg_integer()},
+    unread = [] :: [nquic:stream_id()]
 }).
 
 %%%-----------------------------------------------------------------------------
 %%% MACROS
 %%%-----------------------------------------------------------------------------
 -define(H3_NO_ERROR, 16#100).
+-define(H3_INTERNAL_ERROR, 16#102).
 -define(RESERVED_TYPE, 16#21).
 -define(HOLD_BODY_SIZE, 4000).
 -define(RESERVED_GRACE_MS, 1000).
@@ -152,19 +170,10 @@ handle_quic_events([Event | Rest], Peer) ->
 handle_quic_event({stream_opened, StreamId}, #peer{h3 = H3} = Peer) ->
     {ok, H3a} = nhttp_h3:stream_opened(H3, StreamId, stream_type(StreamId)),
     Peer#peer{h3 = H3a};
-handle_quic_event({stream_data, StreamId}, #peer{ctx = Ctx, h3 = H3} = Peer) ->
-    case nquic_lib:recv(Ctx, StreamId) of
-        {ok, Bin, IsFin, Ctx1} ->
-            Fin =
-                case IsFin of
-                    true -> fin;
-                    false -> nofin
-                end,
-            {ok, H3Events, H3a, Actions} = nhttp_h3:recv(H3, StreamId, Bin, Fin),
-            Peer1 = execute(Actions, Peer#peer{ctx = Ctx1, h3 = H3a}),
-            lists:foldl(fun handle_h3_event/2, Peer1, H3Events);
-        {error, no_data} ->
-            Peer
+handle_quic_event({stream_data, StreamId}, #peer{unread = Unread} = Peer) ->
+    case lists:member(StreamId, Unread) of
+        true -> Peer;
+        false -> read_stream(StreamId, Peer)
     end;
 handle_quic_event({stop_sending, StreamId, Code}, Peer) ->
     report({stop_sending, StreamId, Code}, Peer),
@@ -182,12 +191,37 @@ handle_quic_event(connection_closed, Peer) ->
 handle_quic_event(_Event, Peer) ->
     Peer.
 
+-spec read_stream(nquic:stream_id(), #peer{}) -> #peer{} | closed.
+read_stream(StreamId, #peer{ctx = Ctx, h3 = H3} = Peer) ->
+    case nquic_lib:recv(Ctx, StreamId) of
+        {ok, Bin, IsFin, Ctx1} ->
+            Fin =
+                case IsFin of
+                    true -> fin;
+                    false -> nofin
+                end,
+            {ok, H3Events, H3a, Actions} = nhttp_h3:recv(H3, StreamId, Bin, Fin),
+            Peer1 = execute(Actions, Peer#peer{ctx = Ctx1, h3 = H3a}),
+            lists:foldl(fun handle_h3_event/2, Peer1, H3Events);
+        {error, no_data} ->
+            Peer
+    end.
+
 -spec handle_h3_event(nhttp_h3:event(), #peer{} | closed) -> #peer{} | closed.
 handle_h3_event(_Event, closed) ->
     closed;
 handle_h3_event({request, StreamId, _Request, Fin}, Peer) ->
     report({request, StreamId, Fin}, Peer),
     answer(Peer#peer.mode, StreamId, Fin, Peer);
+handle_h3_event({data, StreamId, Bin, Fin}, #peer{received = Received} = Peer) ->
+    Octets = maps:get(StreamId, Received, 0) + byte_size(Bin),
+    case Fin of
+        fin ->
+            report({body_end, StreamId, Octets}, Peer),
+            Peer#peer{received = maps:remove(StreamId, Received)};
+        nofin ->
+            Peer#peer{received = Received#{StreamId => Octets}}
+    end;
 handle_h3_event(_Event, Peer) ->
     Peer.
 
@@ -213,7 +247,14 @@ answer(stop_then_respond, StreamId, nofin, #peer{ctx = Ctx} = Peer) ->
     {ok, Ctx1} = nquic_lib:stop_sending(Ctx, StreamId, ?H3_NO_ERROR),
     respond(StreamId, <<"stopped">>, Peer#peer{ctx = Ctx1});
 answer(stop_then_respond, StreamId, fin, Peer) ->
-    respond(StreamId, <<"complete">>, Peer).
+    respond(StreamId, <<"complete">>, Peer);
+answer(respond_early, StreamId, _Fin, Peer) ->
+    respond(StreamId, <<"early">>, Peer);
+answer(respond_unread, StreamId, _Fin, #peer{unread = Unread} = Peer) ->
+    respond(StreamId, <<"early">>, Peer#peer{unread = [StreamId | Unread]});
+answer(reset_unread, StreamId, _Fin, #peer{ctx = Ctx, unread = Unread} = Peer) ->
+    {ok, Ctx1} = nquic_lib:reset_stream(Ctx, StreamId, ?H3_INTERNAL_ERROR),
+    Peer#peer{ctx = Ctx1, unread = [StreamId | Unread]}.
 
 -spec respond_pending(nquic:stream_id(), #peer{}) -> #peer{}.
 respond_pending(ReservedId, #peer{pending = Pending} = Peer) ->

@@ -752,6 +752,7 @@ init([]) ->
     progress_fun/0,
     protocol_detail/0,
     proxy_opts/0,
+    quic_send_reason/0,
     redirect_policy/0,
     redirect_reason/0,
     request/0,
@@ -1026,8 +1027,19 @@ HTTP/1.1 checkout is exclusive and ignores this option.
     cancelled
     | rst_stream
     | {flow_control, term()}
-    | {protocol, {h2, nhttp_lib:error_code()} | refused_stream | graceful | nhttp_lib:error()}
+    | {protocol,
+        {h2, nhttp_lib:error_code()}
+        | refused_stream
+        | graceful
+        | nhttp_lib:error()
+        | quic_send_reason()}
     | exceeded_max_response_size.
+
+-doc """
+Why QUIC does not take a send on a request stream of HTTP/3, other than a
+flow control limit.
+""".
+-type quic_send_reason() :: stream_state_error | stream_limit_error | invalid_stream_id.
 
 -type body_reason() ::
     {iterator, term()}
