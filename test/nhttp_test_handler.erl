@@ -987,7 +987,7 @@ sse_pause(_SendChunk, Left, 0) ->
     timer:sleep(Left);
 sse_pause(SendChunk, Left, Keepalive) ->
     timer:sleep(min(Left, Keepalive)),
-    case SendChunk(<<": keepalive\n">>) of
+    case SendChunk(nhttp_sse:comment(<<"keepalive">>)) of
         ok -> sse_pause(SendChunk, Left - Keepalive, Keepalive);
         {error, _} = Error -> Error
     end.
@@ -995,4 +995,6 @@ sse_pause(SendChunk, Left, Keepalive) ->
 -spec sse_event(pos_integer()) -> iolist().
 sse_event(N) ->
     Id = integer_to_binary(N),
-    [nhttp_sse:id(Id), nhttp_sse:event(<<"tick">>, <<"event ", Id/binary, "\nsecond line">>)].
+    {ok, IdField} = nhttp_sse:id(Id),
+    {ok, Event} = nhttp_sse:event(<<"tick">>, <<"event ", Id/binary, "\nsecond line">>),
+    [IdField, Event].

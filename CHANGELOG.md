@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Require `nhttp_lib` 2.3.0, which requires `nquic` 1.3.0.
+
 ## [1.3.0] - 2026-12-02
 
 ### Added
