@@ -1664,28 +1664,46 @@ do_open(#{host := Host, port := Port}, Opts) ->
             undefined -> tcp;
             _ -> ssl
         end,
-    ConnOpts0 = #{
+    ConnOpts = #{
         host => HostBin,
         port => Port,
-        transport => Transport,
         connect_timeout => nhttpc_opts:timeout(connect, Opts),
         protocols => Versions
     },
-    ConnOpts = maybe_add_tls(ConnOpts0, nhttpc_opts:tls(Opts)),
+    case lists:member(http3, Versions) of
+        true ->
+            open_connection(nhttpc_h3_conn, ConnOpts);
+        false ->
+            TcpOpts = ConnOpts#{transport => Transport},
+            open_connection(nhttpc_conn, maybe_add_tls(TcpOpts, nhttpc_opts:tls(Opts)))
+    end.
+
+-doc """
+Start a connection process of `Module` and wait until it is ready. The
+process is linked only while it starts, so a failure that kills it
+reaches the caller as an error and not as an exit signal.
+""".
+-spec open_connection(nhttpc_conn | nhttpc_h3_conn, map()) ->
+    {ok, connection()} | {error, nhttpc:error() | term()}.
+open_connection(Module, ConnOpts) ->
     OldFlag = process_flag(trap_exit, true),
     Result =
-        case nhttpc_conn:start_link(ConnOpts) of
+        case Module:start_link(ConnOpts) of
             {ok, Pid} ->
-                case nhttpc_conn:info(Pid) of
+                case Module:info(Pid) of
                     {ok, #{version := Version, peer := Peer}} ->
                         unlink(Pid),
                         {ok, #{pid => Pid, version => Version, peer => Peer}};
                     {error, Reason} ->
                         unlink(Pid),
                         try
-                            nhttpc_conn:stop(Pid)
+                            Module:stop(Pid)
                         catch
                             _:_ -> ok
+                        end,
+                        receive
+                            {'EXIT', Pid, _} -> ok
+                        after 0 -> ok
                         end,
                         {error, {connect_error, Reason}}
                 end;

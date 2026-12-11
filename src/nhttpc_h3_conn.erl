@@ -32,6 +32,7 @@ Performance characteristics:
 %%%-----------------------------------------------------------------------------
 -export([
     cancel/2,
+    info/1,
     ping/2,
     send_async/3,
     send_async/4,
@@ -139,6 +140,18 @@ Performance characteristics:
 -spec cancel(pid(), reference()) -> ok | {error, not_found}.
 cancel(ConnPid, Ref) ->
     call(ConnPid, {cancel, Ref}, 5000).
+
+-doc """
+Wait until the connection is ready, then return its protocol and the
+address of its peer.
+""".
+-spec info(pid()) ->
+    {ok, #{version := http3, peer := nhttp_lib:peer()}} | {error, nhttpc_error:any_reason()}.
+info(ConnPid) ->
+    case wait_ready(ConnPid, 5000) of
+        ok -> call(ConnPid, info, 5000);
+        {error, _} = Error -> Error
+    end.
 
 -spec ping(pid(), timeout()) -> pong | {error, nhttpc_error:any_reason()}.
 ping(ConnPid, Timeout) ->
@@ -553,6 +566,9 @@ ready_loop(#h3_data{parent = Parent, socket = Socket} = Data) ->
         {'$call', From, ping} ->
             reply(From, pong),
             ready_loop(Data);
+        {'$call', From, info} ->
+            reply(From, {ok, #{version => http3, peer => peer(Data)}}),
+            ready_loop(Data);
         {stop, _From} ->
             close_ctx(Data#h3_data.ctx),
             exit(normal);
@@ -607,6 +623,9 @@ draining_loop(#h3_data{parent = Parent, socket = Socket} = Data) ->
             reply(From, {error, draining}),
             draining_loop(Data);
         {'$call', From, ping} ->
+            reply(From, {error, draining}),
+            draining_loop(Data);
+        {'$call', From, info} ->
             reply(From, {error, draining}),
             draining_loop(Data);
         {stop, _From} ->
@@ -1574,6 +1593,11 @@ stop_request_timeout_checker(#h3_data{request_timeout_check_ref = Ref} = Data) -
 normalize_host(Host) when is_binary(Host) -> Host;
 normalize_host(Host) when is_list(Host) -> list_to_binary(Host);
 normalize_host(Host) when is_tuple(Host) -> list_to_binary(inet:ntoa(Host)).
+
+-spec peer(#h3_data{}) -> nhttp_lib:peer().
+peer(#h3_data{ctx = Ctx}) ->
+    #{addr := Addr, port := Port} = nquic_lib:ctx_peer(Ctx),
+    {Addr, Port}.
 
 -spec quic_idle_timeout(timeout()) -> timeout().
 quic_idle_timeout(infinity) -> 60000;

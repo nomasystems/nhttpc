@@ -136,6 +136,7 @@
 %%%-----------------------------------------------------------------------------
 -export([
     h3_pool_body_above_window/1,
+    h3_conn_body_above_window/1,
     h3_bodies_above_conn_window/1,
     h3_small_request_while_body_waits/1,
     h3_cancel_drops_held_body/1,
@@ -253,6 +254,7 @@ groups() ->
         ]},
         {above_window, [sequence], [
             h3_pool_body_above_window,
+            h3_conn_body_above_window,
             h3_bodies_above_conn_window,
             h3_small_request_while_body_waits,
             h3_cancel_drops_held_body,
@@ -1651,6 +1653,21 @@ h3_pool_body_above_window(Config) ->
      || Size <- ?ABOVE_WINDOW_SIZES, Body <- [pattern_body(Size, 0)]
     ],
     ok = stop_pool(PoolSup),
+    nhttpc_test_server:stop(ServerPid).
+
+h3_conn_body_above_window(Config) ->
+    {ServerPid, Port} = start_extra_server(
+        h3_above_window_conn, Config, #{max_body_size => ?LARGE_BODY_LIMIT}
+    ),
+    {ok, Conn} = nhttpc:open(
+        #{host => <<"127.0.0.1">>, port => Port},
+        #{versions => [http3], tls => #{verify => verify_none}}
+    ),
+    [
+        ?assertEqual(digest(Body), echo({conn, Conn}, Port, Body))
+     || Size <- ?ABOVE_WINDOW_SIZES, Body <- [pattern_body(Size, 0)]
+    ],
+    ok = nhttpc:close(Conn),
     nhttpc_test_server:stop(ServerPid).
 
 %% Twenty bodies of 1048576 octets are above the connection window of

@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the body and keeps the response.
 - HTTP/3: a send that QUIC refuses for a reason other than flow control
   fails only its request, with `{stream_error, {protocol, Reason}}`.
+- `nhttpc:open/2` with `http3` in `versions` opens an HTTP/3 connection.
 
 ## [1.3.0] - 2026-12-02
 
