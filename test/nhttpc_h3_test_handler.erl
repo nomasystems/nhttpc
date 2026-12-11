@@ -9,6 +9,7 @@
 %%%   - GET /many-headers - Three response headers (header-count limit guard)
 %%%   - GET /slow - 2 second delayed response
 %%%   - GET /stream-multi - Multi-frame streamed body
+%%%   - GET /stream-big - Three streamed chunks of 20000 octets each
 %%%   - GET /stream-trailers - Streamed body followed by trailers
 %%%   - GET /abort - Abort the request (server resets the stream)
 %%%   - GET /crash - Handler raises (server resets the stream)
@@ -98,6 +99,14 @@ handle_request(#{method := get, path := <<"/stream-multi", _/binary>>}, State) -
         ok = SendChunk(<<"part-three">>)
     end,
     Headers = [{<<"content-type">>, <<"text/plain">>}],
+    {stream, nhttp_stream:producer(200, Headers, Producer), State};
+handle_request(#{method := get, path := <<"/stream-big", _/binary>>}, State) ->
+    Producer = fun(SendChunk) ->
+        ok = SendChunk(binary:copy(<<"a">>, 20000)),
+        ok = SendChunk(binary:copy(<<"b">>, 20000)),
+        ok = SendChunk(binary:copy(<<"c">>, 20000))
+    end,
+    Headers = [{<<"content-type">>, <<"application/octet-stream">>}],
     {stream, nhttp_stream:producer(200, Headers, Producer), State};
 handle_request(#{method := get, path := <<"/stream-trailers", _/binary>>}, State) ->
     Producer = fun(SendChunk) ->

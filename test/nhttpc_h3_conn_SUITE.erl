@@ -113,7 +113,20 @@
     h3_stream_multi_frame/1,
     h3_stream_trailers/1,
     h3_stream_reset_abort/1,
-    h3_handler_crash/1
+    h3_handler_crash/1,
+    h3_large_data_frames/1,
+    h3_body_above_limit_gets_413/1
+]).
+
+%%%-----------------------------------------------------------------------------
+%%% EXPORTS - RAW PEER TESTS
+%%%-----------------------------------------------------------------------------
+-export([
+    h3_cancel_stops_response_stream/1,
+    h3_request_timeout_stops_response_stream/1,
+    h3_reserved_uni_stream_is_stopped/1,
+    h3_server_bidi_stream_closes_connection/1,
+    h3_stop_sending_keeps_response/1
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -156,6 +169,7 @@ all() ->
         {group, draining},
         {group, sys_callbacks},
         {group, wire_paths},
+        {group, raw_peer},
         {group, faults}
     ].
 
@@ -207,7 +221,16 @@ groups() ->
             h3_stream_multi_frame,
             h3_stream_trailers,
             h3_stream_reset_abort,
-            h3_handler_crash
+            h3_handler_crash,
+            h3_large_data_frames,
+            h3_body_above_limit_gets_413
+        ]},
+        {raw_peer, [sequence], [
+            h3_cancel_stops_response_stream,
+            h3_request_timeout_stops_response_stream,
+            h3_reserved_uni_stream_is_stopped,
+            h3_server_bidi_stream_closes_connection,
+            h3_stop_sending_keeps_response
         ]},
         {faults, [], [
             h3_goaway_drains,
@@ -1417,6 +1440,160 @@ h3_draining_exit_parent(Config) ->
     process_flag(trap_exit, false),
     ok.
 
+%% Every DATA frame of the response is above 16384 octets.
+h3_large_data_frames(Config) ->
+    {ok, ConnPid} = get_conn(Config),
+    Req = #{method => get, path => <<"/stream-big">>, headers => [], body => <<>>},
+    {ok, Ref} = nhttpc_h3_conn:send_async(ConnPid, Req, self()),
+    Expected = iolist_to_binary([
+        binary:copy(<<"a">>, 20000), binary:copy(<<"b">>, 20000), binary:copy(<<"c">>, 20000)
+    ]),
+    receive
+        {nhttpc_response, ConnPid, Ref, {ok, Resp}} ->
+            ?assertEqual(200, maps:get(status, Resp)),
+            ?assertEqual(Expected, maps:get(body, Resp, <<>>))
+    after 10000 -> ct:fail("no /stream-big response")
+    end,
+    ok.
+
+%% nhttp answers a content-length above max_body_size with 413 and
+%% STOP_SENDING(H3_NO_ERROR): a response, and the connection stays usable.
+h3_body_above_limit_gets_413(Config) ->
+    {ServerPid, Port} = start_extra_server(h3_conn_body_limit, Config, #{max_body_size => 1024}),
+    {ok, ConnPid} = start_ready_conn(Port),
+    Body = binary:copy(<<"x">>, 4096),
+    Post = #{
+        method => post,
+        path => <<"/echo">>,
+        headers => [{<<"content-length">>, <<"4096">>}],
+        body => Body
+    },
+    {ok, PostRef} = nhttpc_h3_conn:send_async(ConnPid, Post, self()),
+    receive
+        {nhttpc_response, ConnPid, PostRef, {ok, PostResp}} ->
+            ?assertEqual(413, maps:get(status, PostResp));
+        {nhttpc_error, ConnPid, PostRef, PostReason} ->
+            ct:fail("413 expected, got ~p", [PostReason])
+    after 10000 -> ct:fail("no response to the oversized POST")
+    end,
+    Get = #{method => get, path => <<"/hello">>, headers => [], body => <<>>},
+    {ok, GetRef} = nhttpc_h3_conn:send_async(ConnPid, Get, self()),
+    receive
+        {nhttpc_response, ConnPid, GetRef, {ok, GetResp}} ->
+            ?assertEqual(200, maps:get(status, GetResp))
+    after 10000 -> ct:fail("no response to the GET after the 413")
+    end,
+    nhttpc_h3_conn:stop(ConnPid),
+    nhttpc_test_server:stop(ServerPid),
+    ok.
+
+%%%-----------------------------------------------------------------------------
+%%% RAW PEER TESTS
+%%%-----------------------------------------------------------------------------
+
+%% RFC 9114 Section 4.1.1: a cancel aborts the read of the response with
+%% H3_REQUEST_CANCELLED.
+h3_cancel_stops_response_stream(Config) ->
+    {Peer, Port} = start_raw_peer(hold_response, Config),
+    {ok, ConnPid} = start_ready_conn(Port),
+    {ok, Ref} = nhttpc_h3_conn:send_async(ConnPid, get_req(<<"/held">>), self()),
+    {request, StreamId, fin} = await_report(Peer, request),
+    ok = nhttpc_h3_conn:cancel(ConnPid, Ref),
+    ?assertEqual({stop_sending, StreamId, 16#010c}, await_report(Peer, stop_sending)),
+    nhttpc_h3_conn:stop(ConnPid),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+h3_request_timeout_stops_response_stream(Config) ->
+    {Peer, Port} = start_raw_peer(hold_response, Config),
+    {ok, ConnPid} = nhttpc_h3_conn:start_link((conn_opts(Port))#{request_timeout => 300}),
+    ok = nhttpc_h3_conn:wait_ready(ConnPid, 10000),
+    {ok, Ref} = nhttpc_h3_conn:send_async(ConnPid, get_req(<<"/held">>), self()),
+    {request, StreamId, fin} = await_report(Peer, request),
+    receive
+        {nhttpc_error, ConnPid, Ref, Reason} ->
+            ?assertMatch({request, #{type := request_timeout}}, Reason)
+    after 5000 -> ct:fail("no request timeout")
+    end,
+    ?assertEqual({stop_sending, StreamId, 16#010c}, await_report(Peer, stop_sending)),
+    nhttpc_h3_conn:stop(ConnPid),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+%% RFC 9114 Section 6.2: the client aborts the read of a stream of a
+%% reserved type with H3_STREAM_CREATION_ERROR, and serves the request.
+h3_reserved_uni_stream_is_stopped(Config) ->
+    {Peer, Port} = start_raw_peer(reserved_uni, Config),
+    {ok, ConnPid} = start_ready_conn(Port),
+    {ok, Ref} = nhttpc_h3_conn:send_async(ConnPid, get_req(<<"/reserved">>), self()),
+    {reserved_uni, UniId} = await_report(Peer, reserved_uni),
+    ?assertEqual({stop_sending, UniId, 16#0103}, await_report(Peer, stop_sending)),
+    receive
+        {nhttpc_response, ConnPid, Ref, {ok, Resp}} ->
+            ?assertEqual(200, maps:get(status, Resp))
+    after 5000 -> ct:fail("no response next to the reserved stream")
+    end,
+    nhttpc_h3_conn:stop(ConnPid),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+%% RFC 9114 Section 6.1: a server-initiated bidi stream is a connection
+%% error of type H3_STREAM_CREATION_ERROR.
+h3_server_bidi_stream_closes_connection(Config) ->
+    process_flag(trap_exit, true),
+    {Peer, Port} = start_raw_peer(server_bidi, Config),
+    {ok, ConnPid} = start_ready_conn(Port),
+    {module, nquic_lib} = code:ensure_loaded(nquic_lib),
+    1 = erlang:trace_pattern({nquic_lib, shutdown, 3}, true, [global]),
+    1 = erlang:trace(ConnPid, true, [call]),
+    {ok, Ref} = nhttpc_h3_conn:send_async(ConnPid, get_req(<<"/bidi">>), self()),
+    {server_bidi, _BidiId} = await_report(Peer, server_bidi),
+    receive
+        {nhttpc_error, ConnPid, Ref, Reason} ->
+            ?assertEqual({http3_error, {connection_error, h3_stream_creation_error}}, Reason)
+    after 5000 -> ct:fail("the request was not failed")
+    end,
+    receive
+        {trace, ConnPid, call, {nquic_lib, shutdown, [_Ctx, Code, _Phrase]}} ->
+            ?assertEqual(16#0103, Code)
+    after 5000 -> ct:fail("no CONNECTION_CLOSE from the client")
+    end,
+    receive
+        {'EXIT', ConnPid, ExitReason} ->
+            ?assertEqual({error, {h3_connection_error, h3_stream_creation_error}}, ExitReason)
+    after 5000 -> ct:fail("the connection did not exit")
+    end,
+    ?assertEqual(connection_closed, await_report(Peer, connection_closed)),
+    erlang:trace_pattern({nquic_lib, shutdown, 3}, false, [global]),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+%% RFC 9114 Section 4.1: STOP_SENDING on the request stream does not make
+%% the client discard the complete response, and the connection stays
+%% usable.
+h3_stop_sending_keeps_response(Config) ->
+    {Peer, Port} = start_raw_peer(stop_then_respond, Config),
+    {ok, ConnPid} = start_ready_conn(Port),
+    Post = #{
+        method => post, path => <<"/upload">>, headers => [], body => binary:copy(<<"u">>, 30000)
+    },
+    {ok, PostRef} = nhttpc_h3_conn:send_async(ConnPid, Post, self()),
+    {request, PostStream, nofin} = await_report(Peer, request),
+    receive
+        {nhttpc_response, ConnPid, PostRef, PostResult} ->
+            ?assertMatch({ok, #{status := 200, body := <<"stopped">>}}, PostResult);
+        {nhttpc_error, ConnPid, PostRef, PostReason} ->
+            ct:fail("response discarded: ~p", [PostReason])
+    after 5000 -> ct:fail("no response after STOP_SENDING")
+    end,
+    {ok, GetRef} = nhttpc_h3_conn:send_async(ConnPid, get_req(<<"/after">>), self()),
+    {request, GetStream, fin} = await_report(Peer, request),
+    ?assertNotEqual(PostStream, GetStream),
+    receive
+        {nhttpc_response, ConnPid, GetRef, GetResult} ->
+            ?assertMatch({ok, #{status := 200, body := <<"complete">>}}, GetResult)
+    after 5000 -> ct:fail("no response on the same connection")
+    end,
+    ?assert(is_process_alive(ConnPid)),
+    nhttpc_h3_conn:stop(ConnPid),
+    nhttpc_h3_raw_peer:stop(Peer).
+
 %%%-----------------------------------------------------------------------------
 %%% INTERNAL HELPERS
 %%%-----------------------------------------------------------------------------
@@ -1503,9 +1680,12 @@ start_h3_server(CertFile, KeyFile) ->
 %% A dedicated server (own registered name) for tests that drain it,
 %% so the shared group server keeps accepting new connections.
 start_extra_server(Name, Config) ->
+    start_extra_server(Name, Config, #{}).
+
+start_extra_server(Name, Config, ExtraOpts) ->
     CertFile = proplists:get_value(certfile, Config),
     KeyFile = proplists:get_value(keyfile, Config),
-    ServerOpts = #{
+    ServerOpts = ExtraOpts#{
         port => 0,
         versions => [http3],
         tls => #{certfile => CertFile, keyfile => KeyFile},
@@ -1548,4 +1728,23 @@ mock_pool_mgr_loop(TestPid) ->
             ok;
         _Other ->
             mock_pool_mgr_loop(TestPid)
+    end.
+
+start_raw_peer(Mode, Config) ->
+    CertFile = proplists:get_value(certfile, Config),
+    KeyFile = proplists:get_value(keyfile, Config),
+    {ok, Peer, Port} = nhttpc_h3_raw_peer:start(CertFile, KeyFile, Mode),
+    {Peer, Port}.
+
+get_req(Path) ->
+    #{method => get, path => Path, headers => [], body => <<>>}.
+
+%% The next report of the raw peer whose tag is Tag. Reports with other
+%% tags stay out of the way.
+await_report(Peer, Tag) ->
+    receive
+        {nhttpc_h3_raw_peer, Peer, Report} when element(1, Report) =:= Tag; Report =:= Tag ->
+            Report
+    after 3000 ->
+        ct:fail("raw peer did not report ~p", [Tag])
     end.

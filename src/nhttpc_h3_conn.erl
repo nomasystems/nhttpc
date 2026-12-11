@@ -938,31 +938,29 @@ process_quic_event({stream_data, StreamId}, #h3_data{ctx = Ctx, h3_conn = H3Conn
             Fin = bool_to_fin(IsFin),
             case nhttp_h3:recv(H3Conn, StreamId, Bin, Fin) of
                 {ok, H3Events, H3Conn1, Actions} ->
-                    case nhttpc_h3:execute_actions_noflush(Ctx1, Actions) of
-                        {ok, Ctx2} ->
+                    WasIgnored = nhttp_h3:stream_ignored(H3Conn, StreamId),
+                    Ctx2 = nhttpc_h3:stop_if_ignored(Ctx1, StreamId, WasIgnored, H3Conn1),
+                    case nhttpc_h3:execute_actions_noflush(Ctx2, Actions) of
+                        {ok, Ctx3} ->
                             process_h3_events(
-                                H3Events, Data#h3_data{ctx = Ctx2, h3_conn = H3Conn1}
+                                H3Events, Data#h3_data{ctx = Ctx3, h3_conn = H3Conn1}
                             );
                         {error, Reason} ->
                             fail_all_requests(
-                                Data#h3_data{ctx = Ctx1, h3_conn = H3Conn1},
+                                Data#h3_data{ctx = Ctx2, h3_conn = H3Conn1},
                                 {send_error, Reason}
                             ),
                             exit({error, Reason});
                         {close, Code} ->
                             fail_all_requests(
-                                Data#h3_data{ctx = Ctx1, h3_conn = H3Conn1},
+                                Data#h3_data{ctx = Ctx2, h3_conn = H3Conn1},
                                 {h3_connection_error, Code}
                             ),
-                            ok = nquic_lib:shutdown(Ctx1, Code, <<>>),
+                            ok = nquic_lib:shutdown(Ctx2, Code, <<>>),
                             exit({error, {h3_connection_error, Code}})
                     end;
                 {error, {connection_error, Code, _Msg}} ->
-                    fail_all_requests(
-                        Data#h3_data{ctx = Ctx1}, {http3_error, {connection_error, Code}}
-                    ),
-                    ok = nquic_lib:shutdown(Ctx1, nhttpc_h3:h3_error_to_code(Code), <<>>),
-                    exit({error, {h3_connection_error, Code}});
+                    close_on_connection_error(Code, Data#h3_data{ctx = Ctx1});
                 {error, {stream_error, SId, Code, _Msg}} ->
                     Data1 = reset_stream_with_code(SId, Code, Data#h3_data{ctx = Ctx1}),
                     case find_request_by_stream(SId, Data1) of
@@ -981,17 +979,20 @@ process_quic_event({stream_data, StreamId}, #h3_data{ctx = Ctx, h3_conn = H3Conn
             Data
     end;
 process_quic_event({stream_opened, StreamId}, #h3_data{h3_conn = H3Conn} = Data) ->
-    Type = stream_id_type(StreamId),
-    case nhttp_h3:stream_opened(H3Conn, StreamId, Type) of
+    case nhttpc_h3:peer_stream_opened(H3Conn, StreamId) of
         {ok, H3Conn1} ->
             Data#h3_data{h3_conn = H3Conn1};
         {error, {stream_error, _SId, Code, _Msg}} ->
-            reset_stream_with_code(StreamId, Code, Data)
+            reset_stream_with_code(StreamId, Code, Data);
+        {error, {connection_error, Code, _Msg}} ->
+            close_on_connection_error(Code, Data)
     end;
 process_quic_event({stream_reset, StreamId, ErrorCode}, #h3_data{h3_conn = H3Conn} = Data) ->
     {ok, H3Events, H3Conn1} = nhttp_h3:stream_reset(H3Conn, StreamId, ErrorCode),
     Data1 = Data#h3_data{h3_conn = H3Conn1},
     process_h3_events(H3Events, Data1);
+process_quic_event({stop_sending, _StreamId, _ErrorCode}, Data) ->
+    Data;
 process_quic_event(connection_closed, Data) ->
     fail_all_requests(Data, connection_closed),
     notify_pool_error(Data, connection_closed),
@@ -1006,12 +1007,15 @@ process_quic_events([Event | Rest], Data) ->
     Data1 = process_quic_event(Event, Data),
     process_quic_events(Rest, Data1).
 
--spec stream_id_type(non_neg_integer()) -> bidi | uni.
-stream_id_type(StreamId) ->
-    case StreamId band 2 of
-        0 -> bidi;
-        _ -> uni
-    end.
+-doc """
+Close the connection on an HTTP/3 connection error: fail every request,
+send CONNECTION_CLOSE with the application error code, and exit.
+""".
+-spec close_on_connection_error(nhttp_h3:h3_error_code(), #h3_data{}) -> no_return().
+close_on_connection_error(Code, #h3_data{ctx = Ctx} = Data) ->
+    fail_all_requests(Data, {http3_error, {connection_error, Code}}),
+    ok = nquic_lib:shutdown(Ctx, nhttpc_h3:h3_error_to_code(Code), <<>>),
+    exit({error, {h3_connection_error, Code}}).
 
 %%%-----------------------------------------------------------------------------
 %% H3 EVENT PROCESSING
@@ -1311,20 +1315,31 @@ reject_send(StreamRef, CallerPid, Reason, #h3_data{self = Self} = Data) ->
     release_stream_slot(Data).
 
 -doc """
-Reset one request stream and keep the context the reset produced.
-`nquic_lib:reset_stream/3` flushes, so it advances packet numbers and
-timers: dropping its context replays a packet number the peer already saw.
+Cancel one request stream in both directions with H3_REQUEST_CANCELLED
+(RFC 9114 Section 4.1.1): RESET_STREAM ends the request, STOP_SENDING
+asks the server to stop the response. Both calls flush, so each keeps the
+context it produced: dropping one replays a packet number the peer
+already saw.
 """.
 -spec reset_request_stream(nhttp_lib:stream_id(), #h3_data{}) -> #h3_data{}.
 reset_request_stream(StreamId, Data) ->
-    reset_stream_with_code(StreamId, h3_request_cancelled, Data).
+    #h3_data{ctx = Ctx} = Data1 = reset_stream_with_code(StreamId, h3_request_cancelled, Data),
+    Data1#h3_data{ctx = nhttpc_h3:stop_stream_read(Ctx, StreamId, h3_request_cancelled)}.
 
+-doc """
+Reset the send side of `StreamId` with `Code`. A uni stream of the server
+has no send side, so its read is aborted with the same code instead.
+""".
 -spec reset_stream_with_code(nhttp_lib:stream_id(), nhttp_h3:h3_error_code(), #h3_data{}) ->
     #h3_data{}.
 reset_stream_with_code(StreamId, Code, #h3_data{ctx = Ctx} = Data) ->
     case nquic_lib:reset_stream(Ctx, StreamId, nhttpc_h3:h3_error_to_code(Code)) of
-        {ok, Ctx1} -> Data#h3_data{ctx = Ctx1};
-        {error, _Reason} -> Data
+        {ok, Ctx1} ->
+            Data#h3_data{ctx = Ctx1};
+        {error, stream_state_error} ->
+            Data#h3_data{ctx = nhttpc_h3:stop_stream_read(Ctx, StreamId, Code)};
+        {error, unknown_stream} ->
+            Data
     end.
 
 -spec send_response(

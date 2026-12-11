@@ -47,6 +47,15 @@ header-to-response conversion is needed.
 ]).
 
 %%%-----------------------------------------------------------------------------
+%% EXPORTS - PEER STREAMS
+%%%-----------------------------------------------------------------------------
+-export([
+    peer_stream_opened/2,
+    stop_if_ignored/4,
+    stop_stream_read/3
+]).
+
+%%%-----------------------------------------------------------------------------
 %% TYPES
 %%%-----------------------------------------------------------------------------
 -export_type([h3_response_acc/0]).
@@ -250,3 +259,55 @@ execute_actions_noflush(Ctx, [{send_fin, StreamId, Data} | Rest]) ->
     end;
 execute_actions_noflush(_Ctx, [{close_connection, Code, _Reason} | _Rest]) ->
     {close, Code}.
+
+%%%-----------------------------------------------------------------------------
+%% PEER STREAMS
+%%%-----------------------------------------------------------------------------
+-doc """
+Tell the codec that the server opened `StreamId`. A server-initiated bidi
+stream is a connection error of type `h3_stream_creation_error`: HTTP/3
+defines no use for one, and the client negotiates no extension that does
+(RFC 9114 Section 6.1).
+""".
+-spec peer_stream_opened(nhttp_h3:conn(), nhttp_lib:stream_id()) ->
+    {ok, nhttp_h3:conn()} | {error, nhttp_h3:h3_error()}.
+peer_stream_opened(_H3Conn, StreamId) when StreamId band 2#11 =:= 2#01 ->
+    {error,
+        {connection_error, h3_stream_creation_error,
+            <<"Server-initiated bidirectional stream (RFC 9114 Section 6.1)">>}};
+peer_stream_opened(H3Conn, StreamId) when StreamId band 2#10 =:= 0 ->
+    nhttp_h3:stream_opened(H3Conn, StreamId, bidi);
+peer_stream_opened(H3Conn, StreamId) ->
+    nhttp_h3:stream_opened(H3Conn, StreamId, uni).
+
+-doc """
+Abort the read of a uni stream of an unknown or reserved type with
+`h3_stream_creation_error` (RFC 9114 Section 6.2). `H3Conn` is the codec
+after a read of `StreamId`, and `WasIgnored` is `nhttp_h3:stream_ignored/2`
+before that read. Only the read that classifies the stream stops it, so
+STOP_SENDING goes out one time.
+""".
+-spec stop_if_ignored(nquic:ctx(), nhttp_lib:stream_id(), boolean(), nhttp_h3:conn()) ->
+    nquic:ctx().
+stop_if_ignored(Ctx, _StreamId, true, _H3Conn) ->
+    Ctx;
+stop_if_ignored(Ctx, StreamId, false, H3Conn) ->
+    case nhttp_h3:stream_ignored(H3Conn, StreamId) of
+        true -> stop_stream_read(Ctx, StreamId, h3_stream_creation_error);
+        false -> Ctx
+    end.
+
+-doc """
+Abort the read of `StreamId` with STOP_SENDING and `Code`. The data that
+nquic holds for the stream is dropped and its credit goes back to the
+peer. A stream that nquic already closed needs nothing.
+`nquic_lib:stop_sending/3` flushes, so the returned context replaces the
+one passed in.
+""".
+-spec stop_stream_read(nquic:ctx(), nhttp_lib:stream_id(), nhttp_h3:h3_error_code()) ->
+    nquic:ctx().
+stop_stream_read(Ctx, StreamId, Code) ->
+    case nquic_lib:stop_sending(Ctx, StreamId, h3_error_to_code(Code)) of
+        {ok, Ctx1} -> Ctx1;
+        {error, stream_not_found} -> Ctx
+    end.
