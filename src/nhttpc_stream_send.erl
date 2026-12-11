@@ -684,18 +684,19 @@ write_h2_frames(Frames, Emitted, #h2_upload{socket = Socket} = Upload) ->
 %% INTERNAL: HTTP/3 STREAMING UPLOAD
 %%%-----------------------------------------------------------------------------
 -spec do_h3_streaming_upload(nquic:ctx(), nhttp_lib:request(), nhttpc:opts(), timeout()) ->
-    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
+    nhttpc_request:h3_result(nhttp_lib:response()).
 do_h3_streaming_upload(Ctx, #{body := StreamBody} = Req, Opts, Timeout) ->
     case get_stream_source(StreamBody) of
         {ok, Source, StreamBodyOpts} ->
             case prepare_stream_source(Source, StreamBodyOpts) of
                 {ok, Iterator, Size} ->
                     do_h3_streaming_upload_impl(Ctx, Req, Iterator, Size, Opts, Timeout);
-                {error, _} = Error ->
-                    Error
+                {error, Reason} ->
+                    {error, Reason, Ctx}
             end;
         {error, not_streaming} ->
-            nhttp_error:upload_error(invalid_stream_body)
+            {error, Reason} = nhttp_error:upload_error(invalid_stream_body),
+            {error, Reason, Ctx}
     end.
 
 -spec do_h3_streaming_upload_impl(
@@ -706,18 +707,18 @@ do_h3_streaming_upload(Ctx, #{body := StreamBody} = Req, Opts, Timeout) ->
     nhttpc:opts(),
     timeout()
 ) ->
-    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
+    nhttpc_request:h3_result(nhttp_lib:response()).
 do_h3_streaming_upload_impl(Ctx0, Req, Iterator, Size, Opts, Timeout) ->
     ProgressCb = maps:get(on_upload_progress, Opts, undefined),
     MaxResponseSize = maps:get(max_response_size, Opts, ?DEFAULT_MAX_RESPONSE_SIZE),
     maybe
         {ok, H3Conn0, Ctx1, InitActions} ?= nhttpc_request:init_h3_streams(Ctx0),
         {ok, Ctx2} ?= nhttpc_request:execute_h3_actions(Ctx1, InitActions),
-        {ok, StreamId, Ctx3} ?= nquic_lib:open_stream(Ctx2, #{type => bidi}),
+        {ok, StreamId, Ctx3} ?= nhttpc_request:open_h3_stream(Ctx2, bidi),
         Headers = request_to_h3_headers_with_size(Req, Size),
         {ok, H3Conn1, HeaderActions} ?=
             nhttpc_h3:wrap_h3_send_result(
-                nhttp_h3:send_headers(H3Conn0, StreamId, Headers, nofin)
+                nhttp_h3:send_headers(H3Conn0, StreamId, Headers, nofin), Ctx3
             ),
         {ok, Ctx4} ?= nhttpc_request:execute_h3_actions(Ctx3, HeaderActions),
         {ok, Ctx5} = nquic_lib:flush_notimers(Ctx4),
@@ -755,61 +756,72 @@ request_to_h3_headers_with_size(Req, Size) ->
     non_neg_integer(),
     non_neg_integer() | unknown
 ) ->
-    {ok, nhttp_h3:conn(), nquic:ctx()} | {error, nhttpc_error:any_reason()}.
-stream_h3_upload_data(Ctx, H3Conn, _StreamId, Iterator, _ProgressCb, _Sent, _Total) when
-    Iterator =:= undefined
-->
-    {ok, H3Conn, Ctx};
+    nhttpc_request:h3_result(nhttp_h3:conn()).
 stream_h3_upload_data(Ctx, H3Conn, StreamId, Iterator, ProgressCb, Sent, Total) ->
-    case Iterator() of
+    case next_h3_chunk(Iterator) of
         {ok, Chunk, NextIterator} ->
-            case
-                nhttpc_h3:wrap_h3_send_result(
-                    nhttp_h3:send_data(H3Conn, StreamId, Chunk, nofin)
+            maybe
+                {ok, NewH3Conn, Actions} ?=
+                    nhttpc_h3:wrap_h3_send_result(
+                        nhttp_h3:send_data(H3Conn, StreamId, Chunk, nofin), Ctx
+                    ),
+                {ok, Ctx1} ?= nhttpc_request:execute_h3_actions(Ctx, Actions),
+                {ok, Ctx2} = nquic_lib:flush_notimers(Ctx1),
+                NewSent = Sent + iolist_size(Chunk),
+                ok ?= h3_progress(ProgressCb, NewSent, Total, Ctx2),
+                stream_h3_upload_data(
+                    Ctx2, NewH3Conn, StreamId, NextIterator, ProgressCb, NewSent, Total
                 )
-            of
-                {ok, NewH3Conn, Actions} ->
-                    case nhttpc_request:execute_h3_actions(Ctx, Actions) of
-                        {ok, Ctx1} ->
-                            {ok, Ctx2} = nquic_lib:flush_notimers(Ctx1),
-                            ChunkBytes = iolist_size(Chunk),
-                            NewSent = Sent + ChunkBytes,
-                            maybe_call_progress(ProgressCb, NewSent, Total),
-                            stream_h3_upload_data(
-                                Ctx2,
-                                NewH3Conn,
-                                StreamId,
-                                NextIterator,
-                                ProgressCb,
-                                NewSent,
-                                Total
-                            );
-                        {error, _} = Error ->
-                            Error
-                    end;
-                {error, _} = Error ->
-                    Error
             end;
         fin ->
-            case
-                nhttpc_h3:wrap_h3_send_result(
-                    nhttp_h3:send_data(H3Conn, StreamId, <<>>, fin)
-                )
-            of
-                {ok, NewH3Conn, Actions} ->
-                    case nhttpc_request:execute_h3_actions(Ctx, Actions) of
-                        {ok, Ctx1} ->
-                            {ok, Ctx2} = nquic_lib:flush_notimers(Ctx1),
-                            {ok, NewH3Conn, Ctx2};
-                        {error, _} = Error ->
-                            Error
-                    end;
-                {error, _} = Error ->
-                    Error
+            maybe
+                {ok, NewH3Conn, Actions} ?=
+                    nhttpc_h3:wrap_h3_send_result(
+                        nhttp_h3:send_data(H3Conn, StreamId, <<>>, fin), Ctx
+                    ),
+                {ok, Ctx1} ?= nhttpc_request:execute_h3_actions(Ctx, Actions),
+                {ok, Ctx2} = nquic_lib:flush_notimers(Ctx1),
+                {ok, NewH3Conn, Ctx2}
             end;
         {error, Reason} ->
-            nhttp_error:upload_error(Reason)
+            h3_upload_error(Reason, Ctx)
     end.
+
+-doc """
+The next chunk of the source of a oneshot HTTP/3 upload. A source that
+raises fails as the source of a shared HTTP/2 connection does: with the
+exit reason of a process that raises the same way.
+""".
+-spec next_h3_chunk(stream_iterator()) -> stream_chunk().
+next_h3_chunk(Iterator) ->
+    try
+        Iterator()
+    catch
+        Class:Reason:Stack -> {error, exit_reason(Class, Reason, Stack)}
+    end.
+
+-spec h3_progress(
+    on_upload_progress_callback() | undefined,
+    non_neg_integer(),
+    non_neg_integer() | unknown,
+    nquic:ctx()
+) -> ok | {error, nhttpc_error:any_reason(), nquic:ctx()}.
+h3_progress(ProgressCb, Sent, Total, Ctx) ->
+    try maybe_call_progress(ProgressCb, Sent, Total) of
+        _ -> ok
+    catch
+        Class:Reason:Stack -> h3_upload_error(exit_reason(Class, Reason, Stack), Ctx)
+    end.
+
+-spec h3_upload_error(term(), nquic:ctx()) -> {error, nhttpc_error:any_reason(), nquic:ctx()}.
+h3_upload_error(Reason, Ctx) ->
+    {error, UploadError} = nhttp_error:upload_error(Reason),
+    {error, UploadError, Ctx}.
+
+-spec exit_reason(error | exit | throw, term(), [tuple()]) -> term().
+exit_reason(error, Reason, Stack) -> {Reason, Stack};
+exit_reason(exit, Reason, _Stack) -> Reason;
+exit_reason(throw, Reason, Stack) -> {{nocatch, Reason}, Stack}.
 
 %%%-----------------------------------------------------------------------------
 %% INTERNAL: HELPERS

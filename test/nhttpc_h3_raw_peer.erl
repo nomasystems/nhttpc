@@ -29,7 +29,7 @@ client sends. This peer can.
 %%%-----------------------------------------------------------------------------
 %%% EXPORTS
 %%%-----------------------------------------------------------------------------
--export([start/3, stop/1]).
+-export([start/3, stop/1, drain/1]).
 -export([init/4]).
 
 -export_type([mode/0]).
@@ -62,6 +62,12 @@ client sends. This peer can.
 -spec start(file:filename(), file:filename(), mode()) -> {ok, pid(), inet:port_number()}.
 start(CertFile, KeyFile, Mode) ->
     proc_lib:start(?MODULE, init, [self(), CertFile, KeyFile, Mode]).
+
+-doc "Close the current connection of the peer with CONNECTION_CLOSE(NO_ERROR).".
+-spec drain(pid()) -> ok.
+drain(Peer) ->
+    Peer ! {quic_drain, ?MODULE},
+    ok.
 
 -doc "Stop the peer and its listener.".
 -spec stop(pid()) -> ok.

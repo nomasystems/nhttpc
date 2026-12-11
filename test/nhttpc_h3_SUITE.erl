@@ -375,12 +375,14 @@ h3_events_skips_other_events(_Config) ->
 %%%-----------------------------------------------------------------------------
 
 wrap_h3_send_result_ok(_Config) ->
-    Result = nhttpc_h3:wrap_h3_send_result({ok, mock_conn, []}),
+    Result = nhttpc_h3:wrap_h3_send_result({ok, mock_conn, []}, ctx_placeholder),
     ?assertEqual({ok, mock_conn, []}, Result).
 
 wrap_h3_send_result_error(_Config) ->
-    Result = nhttpc_h3:wrap_h3_send_result({error, some_reason}),
-    ?assertEqual({error, {http3_error, some_reason}}, Result).
+    Result = nhttpc_h3:wrap_h3_send_result(
+        {error, {connection_error, h3_frame_error, <<"bad frame">>}}, ctx_placeholder
+    ),
+    ?assertEqual({error, {protocol_error, http3, {h3, h3_frame_error}}, ctx_placeholder}, Result).
 
 %%%-----------------------------------------------------------------------------
 %%% RESPONSE ACCUMULATOR TESTS
@@ -426,7 +428,7 @@ execute_actions_flush_close_connection(_Config) ->
 execute_actions_noflush_close_connection(_Config) ->
     Actions = [{close_connection, 16#0102, <<"internal">>}],
     ?assertEqual(
-        {close, 16#0102},
+        {close, 16#0102, ctx_placeholder},
         nhttpc_h3:execute_actions_noflush(ctx_placeholder, Actions)
     ).
 
@@ -449,6 +451,6 @@ execute_actions_noflush_close_short_circuits(_Config) ->
         {send_fin, 0, <<"never reached">>}
     ],
     ?assertEqual(
-        {close, 16#010c},
+        {close, 16#010c, ctx_placeholder},
         nhttpc_h3:execute_actions_noflush(ctx_placeholder, Actions)
     ).

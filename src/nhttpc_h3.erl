@@ -27,7 +27,7 @@ header-to-response conversion is needed.
 %%%-----------------------------------------------------------------------------
 -export([
     h3_error_to_code/1,
-    wrap_h3_send_result/1
+    wrap_h3_send_result/2
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -133,15 +133,18 @@ h3_error_to_code(qpack_encoder_stream_error) -> 16#0201;
 h3_error_to_code(qpack_decoder_stream_error) -> 16#0202.
 
 -doc """
-Wrap H3 send result with http3_error tag on failure.
-Used with maybe expressions to transform H3 protocol errors.
+Turn a codec error of a send into the error of `nhttpc_error:from_h3/1`,
+with the QUIC context of the exchange. Used with maybe expressions.
 """.
 -spec wrap_h3_send_result(
-    {ok, nhttp_h3:conn(), [nhttp_h3:action()]} | {error, nhttpc_error:any_reason()}
+    {ok, nhttp_h3:conn(), [nhttp_h3:action()]} | {error, nhttp_h3:h3_error()}, nquic:ctx()
 ) ->
-    {ok, nhttp_h3:conn(), [nhttp_h3:action()]} | {error, nhttpc_error:any_reason()}.
-wrap_h3_send_result({ok, _, _} = Ok) -> Ok;
-wrap_h3_send_result({error, Reason}) -> {error, {http3_error, Reason}}.
+    {ok, nhttp_h3:conn(), [nhttp_h3:action()]} | {error, nhttpc_error:any_reason(), nquic:ctx()}.
+wrap_h3_send_result({ok, _, _} = Ok, _Ctx) ->
+    Ok;
+wrap_h3_send_result({error, Reason}, Ctx) ->
+    {error, Error} = nhttpc_error:from_h3(Reason),
+    {error, Error, Ctx}.
 
 %%%-----------------------------------------------------------------------------
 %% H3 RESPONSE EVENT PROCESSING
@@ -242,23 +245,25 @@ so the caller can batch multiple requests before a single
 `nquic_lib:flush_notimers/1`.
 """.
 -spec execute_actions_noflush(nquic:ctx(), [nhttp_h3:action()]) ->
-    {ok, nquic:ctx()} | {error, nhttpc_error:any_reason()} | {close, non_neg_integer()}.
+    {ok, nquic:ctx()}
+    | {error, nhttpc_error:any_reason(), nquic:ctx()}
+    | {close, non_neg_integer(), nquic:ctx()}.
 execute_actions_noflush(Ctx, []) ->
     {ok, Ctx};
 execute_actions_noflush(Ctx, [{send, StreamId, Data} | Rest]) ->
     case nquic_lib:send(Ctx, StreamId, Data) of
         {ok, Ctx1} -> execute_actions_noflush(Ctx1, Rest);
-        {error, _} = Error -> Error;
-        {error, Reason, _Ctx1} -> {error, Reason}
+        {error, Reason} -> {error, Reason, Ctx};
+        {error, _, _} = Error -> Error
     end;
 execute_actions_noflush(Ctx, [{send_fin, StreamId, Data} | Rest]) ->
     case nquic_lib:send_fin_noflush(Ctx, StreamId, Data) of
         {ok, Ctx1} -> execute_actions_noflush(Ctx1, Rest);
-        {error, _} = Error -> Error;
-        {error, Reason, _Ctx1} -> {error, Reason}
+        {error, Reason} -> {error, Reason, Ctx};
+        {error, _, _} = Error -> Error
     end;
-execute_actions_noflush(_Ctx, [{close_connection, Code, _Reason} | _Rest]) ->
-    {close, Code}.
+execute_actions_noflush(Ctx, [{close_connection, Code, _Reason} | _Rest]) ->
+    {close, Code, Ctx}.
 
 %%%-----------------------------------------------------------------------------
 %% PEER STREAMS

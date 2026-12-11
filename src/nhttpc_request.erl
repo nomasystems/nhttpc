@@ -38,8 +38,11 @@ This module handles:
 -export([
     execute_h3_actions/2,
     init_h3_streams/1,
+    open_h3_stream/2,
     recv_h3_response/5
 ]).
+
+-export_type([h3_result/1]).
 
 %% Redirect helpers (for stream modules)
 -export([
@@ -700,6 +703,54 @@ do_pooled_request(Req, UrlInfo, PoolRef, Opts) when is_map(UrlInfo) ->
 ) ->
     {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
 do_poolless_h3_exchange(Req, Host, Port, Opts, Timeout, MaxResponseSize, Sink, IsStreamingBody) ->
+    Caller = self(),
+    Tag = make_ref(),
+    {Pid, MRef} = spawn_opt(
+        fun() ->
+            Caller !
+                {Tag, h3_exchange(Req, Host, Port, Opts, Timeout, MaxResponseSize, IsStreamingBody)}
+        end,
+        [link, monitor]
+    ),
+    apply_sink_to_response(await_h3_exchange(Pid, MRef, Tag), Sink).
+
+-doc """
+Wait for the process that runs one oneshot HTTP/3 exchange. The process
+owns the QUIC connection, so its timer and packet messages never reach
+the mailbox of the caller, and they die with it.
+""".
+-spec await_h3_exchange(pid(), reference(), reference()) ->
+    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
+await_h3_exchange(Pid, MRef, Tag) ->
+    receive
+        {Tag, Result} ->
+            true = demonitor(MRef, [flush]),
+            ok = unlink_flush(Pid),
+            Result;
+        {'DOWN', MRef, process, Pid, Reason} ->
+            ok = unlink_flush(Pid),
+            exit(Reason)
+    end.
+
+-spec unlink_flush(pid()) -> ok.
+unlink_flush(Pid) ->
+    true = unlink(Pid),
+    receive
+        {'EXIT', Pid, _} -> ok
+    after 0 -> ok
+    end.
+
+-spec h3_exchange(
+    nhttp_lib:request(),
+    binary(),
+    inet:port_number(),
+    nhttpc:opts(),
+    timeout(),
+    pos_integer() | infinity,
+    boolean()
+) ->
+    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
+h3_exchange(Req, Host, Port, Opts, Timeout, MaxResponseSize, IsStreamingBody) ->
     ConnectTimeout = min(nhttpc_opts:timeout(connect, Opts), Timeout),
     HostBin = normalize_h3_host(Host),
     HostStr = binary_to_list(HostBin),
@@ -708,21 +759,34 @@ do_poolless_h3_exchange(Req, Host, Port, Opts, Timeout, MaxResponseSize, Sink, I
         idle_timeout => Timeout
     },
     case nquic:connect(HostStr, Port, ConnectOpts#{timeout => ConnectTimeout}) of
-        {ok, Ctx1} ->
-            Result =
-                case IsStreamingBody of
-                    true ->
-                        nhttpc_stream_send:do_h3_streaming_upload(
-                            Ctx1, Req, Opts, Timeout
-                        );
-                    false ->
-                        do_h3_request(Ctx1, Req, Timeout, MaxResponseSize)
-                end,
-            nquic_lib:close(Ctx1),
-            apply_sink_to_response(Result, Sink);
+        {ok, Ctx} when IsStreamingBody ->
+            close_h3_exchange(nhttpc_stream_send:do_h3_streaming_upload(Ctx, Req, Opts, Timeout));
+        {ok, Ctx} ->
+            close_h3_exchange(do_h3_request(Ctx, Req, Timeout, MaxResponseSize));
         {error, Reason} ->
             {error, {connect_error, Reason}}
     end.
+
+-doc """
+Close the connection with the last context of the exchange. An HTTP/3
+connection error closes it with its application error code.
+""".
+-spec close_h3_exchange(h3_result(nhttp_lib:response())) ->
+    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
+close_h3_exchange({ok, Resp, Ctx}) ->
+    {ok, _} = nquic_lib:close(Ctx),
+    {ok, Resp};
+close_h3_exchange({error, Reason, Ctx}) ->
+    {ok, _} = nquic_lib:close(Ctx, h3_close_opts(Reason)),
+    {error, Reason}.
+
+-spec h3_close_opts(nhttpc_error:any_reason()) -> nquic:close_opts().
+h3_close_opts({protocol_error, http3, {h3, Code}}) when is_atom(Code) ->
+    #{scope => application, error_code => nhttpc_h3:h3_error_to_code(Code)};
+h3_close_opts({protocol_error, http3, {h3, Code}}) when is_integer(Code) ->
+    #{scope => application, error_code => Code};
+h3_close_opts(_Reason) ->
+    #{}.
 
 -spec do_poolless_request(
     nhttp_lib:request(), nhttpc_url:http_url_info(), nhttpc:opts(), body_sink()
@@ -791,6 +855,16 @@ tcp_transport(ssl) -> ssl;
 tcp_transport(_) -> tcp.
 
 -type shared_via() :: {pool, term()} | {conn, pid()}.
+
+-doc "The result of a step of a oneshot HTTP/3 exchange, with the last QUIC context.".
+-type h3_result(T) :: {ok, T, nquic:ctx()} | {error, nhttpc_error:any_reason(), nquic:ctx()}.
+
+-type h3_recv() :: #{
+    stream_id := nhttp_lib:stream_id(),
+    timeout := timeout(),
+    deadline := integer() | infinity,
+    max_response_size := pos_integer() | infinity
+}.
 
 -type body_sink() ::
     none
@@ -1458,12 +1532,12 @@ send_frames(Socket, Frames) ->
 %% INTERNAL: HTTP/3 REQUEST
 %%%-----------------------------------------------------------------------------
 -spec do_h3_request(nquic:ctx(), nhttp_lib:request(), timeout(), pos_integer() | infinity) ->
-    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
+    h3_result(nhttp_lib:response()).
 do_h3_request(Ctx0, Req, Timeout, MaxResponseSize) ->
     maybe
         {ok, H3Conn0, Ctx1, InitActions} ?= init_h3_streams(Ctx0),
         {ok, Ctx2} ?= execute_h3_actions(Ctx1, InitActions),
-        {ok, StreamId, Ctx3} ?= nquic_lib:open_stream(Ctx2, #{type => bidi}),
+        {ok, StreamId, Ctx3} ?= open_h3_stream(Ctx2, bidi),
         Headers = nhttpc_h3:request_to_h3_headers(Req),
         Body = maps:get(body, Req, <<>>),
         HasBody = iolist_size(Body) > 0,
@@ -1474,57 +1548,59 @@ do_h3_request(Ctx0, Req, Timeout, MaxResponseSize) ->
             end,
         {ok, H3Conn1, HeaderActions} ?=
             nhttpc_h3:wrap_h3_send_result(
-                nhttp_h3:send_headers(H3Conn0, StreamId, Headers, EndStream)
+                nhttp_h3:send_headers(H3Conn0, StreamId, Headers, EndStream), Ctx3
             ),
         {ok, H3ConnFinal, Ctx4} ?=
             maybe_send_h3_body(Ctx3, H3Conn1, StreamId, Body, HasBody, HeaderActions),
-        {ok, Ctx5} = nquic_lib:flush_notimers(Ctx4),
-        recv_h3_response(Ctx5, H3ConnFinal, StreamId, Timeout, MaxResponseSize)
+        recv_h3_response(Ctx4, H3ConnFinal, StreamId, Timeout, MaxResponseSize)
     end.
 
 -spec execute_h3_actions(nquic:ctx(), [nhttp_h3:action()]) ->
-    {ok, nquic:ctx()} | {error, nhttpc_error:any_reason()}.
-execute_h3_actions(Ctx, Actions) ->
-    case nhttpc_h3:execute_actions_noflush(Ctx, Actions) of
+    {ok, nquic:ctx()} | {error, nhttpc_error:any_reason(), nquic:ctx()}.
+execute_h3_actions(Ctx0, Actions) ->
+    case nhttpc_h3:execute_actions_noflush(Ctx0, Actions) of
         {ok, _} = Ok -> Ok;
-        {error, _} = Error -> Error;
-        {close, Code} -> {error, {http3_error, {connection_close, Code}}}
+        {error, Reason, Ctx} -> h3_error(h3_quic_error(Reason), Ctx);
+        {close, Code, Ctx} -> h3_error(nhttpc_error:from_h3(Code), Ctx)
     end.
 
 -spec handle_h3_recv_events(
-    nhttp_lib:stream_id(),
-    pos_integer() | infinity,
-    nhttpc_h3:h3_response_acc(),
-    [nhttp_h3:event()]
+    h3_recv(), nhttpc_h3:h3_response_acc(), [nhttp_h3:event()], nquic:ctx()
 ) ->
-    {continue, nhttpc_h3:h3_response_acc()}
-    | {done, nhttp_lib:response()}
-    | {error, nhttpc_error:any_reason()}.
-handle_h3_recv_events(StreamId, MaxResponseSize, Acc, Events) ->
+    {continue, nhttpc_h3:h3_response_acc()} | h3_result(nhttp_lib:response()).
+handle_h3_recv_events(#{stream_id := StreamId, max_response_size := Max}, Acc, Events, Ctx) ->
     case nhttpc_h3:process_h3_response_events(Events, StreamId, Acc) of
-        {continue, #{acc_size := AccSize}} when
-            MaxResponseSize =/= infinity, AccSize > MaxResponseSize
-        ->
-            nhttp_error:response_too_large(AccSize, MaxResponseSize);
-        Other ->
-            Other
+        {continue, #{acc_size := AccSize}} when Max =/= infinity, AccSize > Max ->
+            h3_error(nhttp_error:response_too_large(AccSize, Max), Ctx);
+        {continue, _} = Continue ->
+            Continue;
+        {done, Resp} ->
+            {ok, Resp, Ctx};
+        {error, Reason} ->
+            {error, Reason, Ctx}
     end.
 
 -spec init_h3_streams(nquic:ctx()) ->
-    {ok, nhttp_h3:conn(), nquic:ctx(), [nhttp_h3:action()]} | {error, nhttpc_error:any_reason()}.
+    {ok, nhttp_h3:conn(), nquic:ctx(), [nhttp_h3:action()]}
+    | {error, nhttpc_error:any_reason(), nquic:ctx()}.
 init_h3_streams(Ctx0) ->
-    H3Conn = nhttp_h3:new(client, #{}),
     maybe
-        {ok, CtrlId, Ctx1} ?= nquic_lib:open_stream(Ctx0, #{type => uni}),
-        {ok, EncId, Ctx2} ?= nquic_lib:open_stream(Ctx1, #{type => uni}),
-        {ok, DecId, Ctx3} ?= nquic_lib:open_stream(Ctx2, #{type => uni}),
-        {ok, H3Conn1, Actions} ?=
-            nhttp_h3:init_local_streams(H3Conn, #{
-                control => CtrlId,
-                encoder => EncId,
-                decoder => DecId
-            }),
-        {ok, H3Conn1, Ctx3, Actions}
+        {ok, CtrlId, Ctx1} ?= open_h3_stream(Ctx0, uni),
+        {ok, EncId, Ctx2} ?= open_h3_stream(Ctx1, uni),
+        {ok, DecId, Ctx3} ?= open_h3_stream(Ctx2, uni),
+        {ok, H3Conn, Actions} = nhttp_h3:init_local_streams(nhttp_h3:new(client, #{}), #{
+            control => CtrlId,
+            encoder => EncId,
+            decoder => DecId
+        }),
+        {ok, H3Conn, Ctx3, Actions}
+    end.
+
+-spec open_h3_stream(nquic:ctx(), uni | bidi) -> h3_result(nhttp_lib:stream_id()).
+open_h3_stream(Ctx, Type) ->
+    case nquic_lib:open_stream(Ctx, #{type => Type}) of
+        {ok, _, _} = Ok -> Ok;
+        {error, Reason} -> h3_error(h3_quic_error(Reason), Ctx)
     end.
 
 -spec maybe_send_h3_body(
@@ -1535,21 +1611,18 @@ init_h3_streams(Ctx0) ->
     boolean(),
     [nhttp_h3:action()]
 ) ->
-    {ok, nhttp_h3:conn(), nquic:ctx()} | {error, nhttpc_error:any_reason()}.
+    h3_result(nhttp_h3:conn()).
 maybe_send_h3_body(Ctx, H3Conn, _StreamId, _Body, false, HeaderActions) ->
     case execute_h3_actions(Ctx, HeaderActions) of
         {ok, Ctx1} -> {ok, H3Conn, Ctx1};
-        {error, _} = Error -> Error
+        {error, _, _} = Error -> Error
     end;
 maybe_send_h3_body(Ctx, H3Conn, StreamId, Body, true, HeaderActions) ->
-    case nhttpc_h3:wrap_h3_send_result(nhttp_h3:send_data(H3Conn, StreamId, Body, fin)) of
-        {ok, NewH3Conn, BodyActions} ->
-            case execute_h3_actions(Ctx, HeaderActions ++ BodyActions) of
-                {ok, Ctx1} -> {ok, NewH3Conn, Ctx1};
-                {error, _} = Error -> Error
-            end;
-        {error, _} = Error ->
-            Error
+    maybe
+        {ok, NewH3Conn, BodyActions} ?=
+            nhttpc_h3:wrap_h3_send_result(nhttp_h3:send_data(H3Conn, StreamId, Body, fin), Ctx),
+        {ok, Ctx1} ?= execute_h3_actions(Ctx, HeaderActions ++ BodyActions),
+        {ok, NewH3Conn, Ctx1}
     end.
 
 -spec normalize_h3_host(binary()) -> binary().
@@ -1558,94 +1631,76 @@ normalize_h3_host(Host) when is_binary(Host) -> Host.
 -spec process_h3_quic_events(
     nquic:ctx(),
     nhttp_h3:conn(),
-    nhttp_lib:stream_id(),
-    timeout(),
-    pos_integer() | infinity,
+    h3_recv(),
     nhttpc_h3:h3_response_acc(),
     [nquic_protocol:event()]
 ) ->
-    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
-process_h3_quic_events(Ctx, H3Conn, StreamId, Timeout, MaxResponseSize, Acc, []) ->
-    recv_h3_response_loop(Ctx, H3Conn, StreamId, Timeout, MaxResponseSize, Acc);
-process_h3_quic_events(Ctx, H3Conn, StreamId, Timeout, MaxResponseSize, Acc, [Event | Rest]) ->
-    case Event of
-        {stream_data, SId} ->
-            case nquic_lib:recv(Ctx, SId) of
-                {ok, Data, IsFin, Ctx1} ->
-                    Fin =
-                        case IsFin of
-                            true -> fin;
-                            false -> nofin
-                        end,
-                    case nhttp_h3:recv(H3Conn, SId, Data, Fin) of
-                        {ok, H3Events, NewH3Conn, Actions} ->
-                            WasIgnored = nhttp_h3:stream_ignored(H3Conn, SId),
-                            Ctx1a = nhttpc_h3:stop_if_ignored(Ctx1, SId, WasIgnored, NewH3Conn),
-                            case execute_h3_actions(Ctx1a, Actions) of
-                                {ok, Ctx2} ->
-                                    case
-                                        handle_h3_recv_events(
-                                            StreamId, MaxResponseSize, Acc, H3Events
-                                        )
-                                    of
-                                        {continue, NewAcc} ->
-                                            process_h3_quic_events(
-                                                Ctx2,
-                                                NewH3Conn,
-                                                StreamId,
-                                                Timeout,
-                                                MaxResponseSize,
-                                                NewAcc,
-                                                Rest
-                                            );
-                                        {done, Resp} ->
-                                            {ok, Resp};
-                                        {error, _} = Error ->
-                                            Error
-                                    end;
-                                {error, _} = Error ->
-                                    Error
-                            end;
-                        {error, Reason} ->
-                            {error, {http3_error, Reason}}
-                    end;
-                {error, Reason} ->
-                    {error, {quic_error, Reason}}
-            end;
-        {stream_opened, SId} ->
-            case nhttpc_h3:peer_stream_opened(H3Conn, SId) of
-                {ok, NewH3Conn} ->
-                    process_h3_quic_events(
-                        Ctx, NewH3Conn, StreamId, Timeout, MaxResponseSize, Acc, Rest
-                    );
-                {error, {connection_error, Code, _Msg} = Reason} ->
-                    CloseOpts = #{
-                        scope => application, error_code => nhttpc_h3:h3_error_to_code(Code)
-                    },
-                    {ok, _ClosedCtx} = nquic_lib:close(Ctx, CloseOpts),
-                    nhttpc_error:from_h3(Reason);
-                {error, Reason} ->
-                    {error, {http3_error, Reason}}
-            end;
-        {stream_reset, SId, AppErrorCode} ->
-            {ok, H3Events, NewH3Conn} = nhttp_h3:stream_reset(H3Conn, SId, AppErrorCode),
-            case handle_h3_recv_events(StreamId, MaxResponseSize, Acc, H3Events) of
-                {continue, NewAcc} ->
-                    process_h3_quic_events(
-                        Ctx, NewH3Conn, StreamId, Timeout, MaxResponseSize, NewAcc, Rest
-                    );
-                {done, Resp} ->
-                    {ok, Resp};
-                {error, _} = Error ->
-                    Error
-            end;
-        connection_closed ->
-            {error, {quic_closed, connection_closed}};
-        _ ->
-            process_h3_quic_events(
-                Ctx, H3Conn, StreamId, Timeout, MaxResponseSize, Acc, Rest
-            )
+    h3_result(nhttp_lib:response()).
+process_h3_quic_events(Ctx, H3Conn, Recv, Acc, []) ->
+    recv_h3_response_loop(Ctx, H3Conn, Recv, Acc);
+process_h3_quic_events(Ctx, H3Conn, Recv, Acc, [{stream_data, SId} | Rest]) ->
+    case nquic_lib:recv(Ctx, SId) of
+        {ok, Data, IsFin, Ctx1} ->
+            recv_h3_stream_data(Ctx1, H3Conn, Recv, Acc, {SId, Data, IsFin}, Rest);
+        {error, no_data} ->
+            process_h3_quic_events(Ctx, H3Conn, Recv, Acc, Rest);
+        {error, Reason} ->
+            h3_error(h3_quic_error(Reason), Ctx)
+    end;
+process_h3_quic_events(Ctx, H3Conn0, Recv, Acc, [{stream_opened, SId} | Rest]) ->
+    case nhttpc_h3:peer_stream_opened(H3Conn0, SId) of
+        {ok, H3Conn} -> process_h3_quic_events(Ctx, H3Conn, Recv, Acc, Rest);
+        {error, Reason} -> h3_error(nhttpc_error:from_h3(Reason), Ctx)
+    end;
+process_h3_quic_events(Ctx, H3Conn0, Recv, Acc0, [{stream_reset, SId, AppErrorCode} | Rest]) ->
+    {ok, H3Events, H3Conn} = nhttp_h3:stream_reset(H3Conn0, SId, AppErrorCode),
+    maybe
+        {continue, Acc} ?= handle_h3_recv_events(Recv, Acc0, H3Events, Ctx),
+        process_h3_quic_events(Ctx, H3Conn, Recv, Acc, Rest)
+    end;
+process_h3_quic_events(Ctx, _H3Conn, _Recv, _Acc, [connection_closed | _]) ->
+    h3_error(nhttp_error:connection_closed(), Ctx);
+process_h3_quic_events(Ctx, H3Conn, Recv, Acc, [_ | Rest]) ->
+    process_h3_quic_events(Ctx, H3Conn, Recv, Acc, Rest).
+
+-spec recv_h3_stream_data(
+    nquic:ctx(),
+    nhttp_h3:conn(),
+    h3_recv(),
+    nhttpc_h3:h3_response_acc(),
+    {nhttp_lib:stream_id(), binary(), boolean()},
+    [nquic_protocol:event()]
+) ->
+    h3_result(nhttp_lib:response()).
+recv_h3_stream_data(Ctx0, H3Conn0, Recv, Acc0, {SId, Data, IsFin}, Rest) ->
+    maybe
+        {ok, H3Events, H3Conn, Actions} ?= h3_codec_recv(H3Conn0, SId, Data, IsFin, Ctx0),
+        Ctx1 = nhttpc_h3:stop_if_ignored(
+            Ctx0, SId, nhttp_h3:stream_ignored(H3Conn0, SId), H3Conn
+        ),
+        {ok, Ctx2} ?= execute_h3_actions(Ctx1, Actions),
+        {continue, Acc} ?= handle_h3_recv_events(Recv, Acc0, H3Events, Ctx2),
+        process_h3_quic_events(Ctx2, H3Conn, Recv, Acc, Rest)
     end.
+
+-spec h3_codec_recv(nhttp_h3:conn(), nhttp_lib:stream_id(), binary(), boolean(), nquic:ctx()) ->
+    {ok, [nhttp_h3:event()], nhttp_h3:conn(), [nhttp_h3:action()]}
+    | {error, nhttpc_error:any_reason(), nquic:ctx()}.
+h3_codec_recv(H3Conn, SId, Data, true, Ctx) ->
+    h3_codec_recv_result(nhttp_h3:recv(H3Conn, SId, Data, fin), Ctx);
+h3_codec_recv(H3Conn, SId, Data, false, Ctx) ->
+    h3_codec_recv_result(nhttp_h3:recv(H3Conn, SId, Data, nofin), Ctx).
+
+-spec h3_codec_recv_result(
+    {ok, [nhttp_h3:event()], nhttp_h3:conn(), [nhttp_h3:action()]} | {error, nhttp_h3:h3_error()},
+    nquic:ctx()
+) ->
+    {ok, [nhttp_h3:event()], nhttp_h3:conn(), [nhttp_h3:action()]}
+    | {error, nhttpc_error:any_reason(), nquic:ctx()}.
+h3_codec_recv_result({ok, _, _, _} = Ok, _Ctx) ->
+    Ok;
+h3_codec_recv_result({error, Reason}, Ctx) ->
+    h3_error(nhttpc_error:from_h3(Reason), Ctx).
 
 -spec recv_h3_response(
     nquic:ctx(),
@@ -1654,31 +1709,64 @@ process_h3_quic_events(Ctx, H3Conn, StreamId, Timeout, MaxResponseSize, Acc, [Ev
     timeout(),
     pos_integer() | infinity
 ) ->
-    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
+    h3_result(nhttp_lib:response()).
 recv_h3_response(Ctx, H3Conn, StreamId, Timeout, MaxResponseSize) ->
-    Acc = nhttpc_h3:new_response_acc(),
-    recv_h3_response_loop(Ctx, H3Conn, StreamId, Timeout, MaxResponseSize, Acc).
+    Recv = #{
+        stream_id => StreamId,
+        timeout => Timeout,
+        deadline => h3_deadline(Timeout),
+        max_response_size => MaxResponseSize
+    },
+    recv_h3_response_loop(Ctx, H3Conn, Recv, nhttpc_h3:new_response_acc()).
 
--spec recv_h3_response_loop(
-    nquic:ctx(),
-    nhttp_h3:conn(),
-    nhttp_lib:stream_id(),
-    timeout(),
-    pos_integer() | infinity,
-    nhttpc_h3:h3_response_acc()
-) ->
-    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
-recv_h3_response_loop(Ctx, H3Conn, StreamId, Timeout, MaxResponseSize, Acc) ->
-    case nquic_lib:recv_direct(Ctx, Timeout) of
-        {ok, QuicEvents, Ctx1} ->
-            process_h3_quic_events(
-                Ctx1, H3Conn, StreamId, Timeout, MaxResponseSize, Acc, QuicEvents
-            );
-        {error, timeout, _Ctx1} ->
-            nhttp_error:request_timeout(Timeout);
-        {error, Reason, _Ctx1} ->
-            {error, {quic_error, Reason}}
+-spec recv_h3_response_loop(nquic:ctx(), nhttp_h3:conn(), h3_recv(), nhttpc_h3:h3_response_acc()) ->
+    h3_result(nhttp_lib:response()).
+recv_h3_response_loop(Ctx0, H3Conn, #{timeout := Timeout, deadline := Deadline} = Recv, Acc) ->
+    case h3_remaining(Deadline) of
+        0 ->
+            h3_error(nhttp_error:request_timeout(Timeout), Ctx0);
+        Remaining ->
+            %% Data that the congestion window or the pacer held back leaves only on a flush.
+            {ok, Ctx1} = nquic_lib:flush(Ctx0),
+            case nquic_lib:recv_direct(Ctx1, Remaining) of
+                {ok, QuicEvents, Ctx2} ->
+                    process_h3_quic_events(Ctx2, H3Conn, Recv, Acc, QuicEvents);
+                {error, {transport_error, idle_timeout}, Ctx2} ->
+                    h3_error(nhttp_error:request_timeout(Timeout), Ctx2);
+                {error, Reason, Ctx2} ->
+                    h3_error(h3_quic_error(Reason), Ctx2)
+            end
     end.
+
+-spec h3_deadline(timeout()) -> integer() | infinity.
+h3_deadline(infinity) ->
+    infinity;
+h3_deadline(Timeout) ->
+    erlang:monotonic_time(millisecond) + Timeout.
+
+-spec h3_remaining(integer() | infinity) -> timeout().
+h3_remaining(infinity) ->
+    infinity;
+h3_remaining(Deadline) ->
+    max(0, Deadline - erlang:monotonic_time(millisecond)).
+
+-doc """
+Map a QUIC failure after the connection opened to the error that HTTP/1.1
+and HTTP/2 give for the same event. A window of the peer that cannot take
+the body is a flow control error. Any other failure ends the connection.
+""".
+-spec h3_quic_error(term()) -> {error, nhttpc_error:any_reason()}.
+h3_quic_error({stream_flow_control_blocked, Limit}) ->
+    nhttpc_error:stream_error({flow_control, {stream_window, Limit}});
+h3_quic_error({conn_flow_control_blocked, Limit}) ->
+    nhttpc_error:stream_error({flow_control, {connection_window, Limit}});
+h3_quic_error(_Reason) ->
+    nhttp_error:connection_closed().
+
+-spec h3_error({error, nhttpc_error:any_reason()}, nquic:ctx()) ->
+    {error, nhttpc_error:any_reason(), nquic:ctx()}.
+h3_error({error, Reason}, Ctx) ->
+    {error, Reason, Ctx}.
 
 %%%-----------------------------------------------------------------------------
 %% INTERNAL: COMPRESSION
