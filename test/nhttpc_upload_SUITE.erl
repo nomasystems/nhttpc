@@ -28,6 +28,12 @@
 -define(TIMEOUT_CHUNK, 20000).
 -define(TIMEOUT_CHUNKS, 5).
 -define(UPLOAD_TIMEOUT_MS, 1000).
+%% Oneshot HTTP/3 bodies: sizes, repeats, the stream window of nhttp.
+-define(H3_BODY_SIZES, [20000, 40000, 65536, 1000000]).
+-define(H3_REPEATS, 20).
+-define(H3_CHUNK, 16384).
+-define(H3_STREAM_WINDOW, 1048576).
+-define(H3_TIMEOUT_MS, 5000).
 -define(PEER_WAIT_MS, 10000).
 -define(PEER_POLL_MS, 20).
 -define(FIRST_STREAM, 1).
@@ -78,7 +84,14 @@
     h3_iter_upload/1,
     h3_explicit_content_length/1,
     h3_iter_returns_error/1,
-    h3_progress_callback/1
+    h3_progress_callback/1,
+    h3_oneshot_iodata_bodies/1,
+    h3_oneshot_sized_stream_bodies/1,
+    h3_oneshot_unsized_stream_bodies/1,
+    h3_oneshot_after_window_failures/1,
+    h3_oneshot_keeps_caller_quic_messages/1,
+    h3_oneshot_iterator_raise_is_body_error/1,
+    h3_oneshot_progress_raise_is_body_error/1
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -138,7 +151,14 @@ groups() ->
             h3_iter_upload,
             h3_explicit_content_length,
             h3_iter_returns_error,
-            h3_progress_callback
+            h3_progress_callback,
+            h3_oneshot_iodata_bodies,
+            h3_oneshot_sized_stream_bodies,
+            h3_oneshot_unsized_stream_bodies,
+            h3_oneshot_after_window_failures,
+            h3_oneshot_keeps_caller_quic_messages,
+            h3_oneshot_iterator_raise_is_body_error,
+            h3_oneshot_progress_raise_is_body_error
         ]}
     ].
 
@@ -939,6 +959,113 @@ h3_progress_callback(Config) ->
     Progress = collect_progress([]),
     ?assert(length(Progress) >= 1),
     ok.
+
+%% A oneshot iodata body larger than one congestion window reaches the
+%% peer, and the request leaves no timer of its connection behind.
+h3_oneshot_iodata_bodies(Config) ->
+    Url = tls_url(?config(server_port, Config), <<"/echo">>),
+    ok = repeat_h3_bodies(Url, fun(Body) -> Body end),
+    assert_no_quic_timeout().
+
+h3_oneshot_sized_stream_bodies(Config) ->
+    Url = tls_url(?config(server_port, Config), <<"/echo">>),
+    ok = repeat_h3_bodies(Url, fun(Body) ->
+        {stream, chunk_iterator(Body), #{size => byte_size(Body)}}
+    end),
+    assert_no_quic_timeout().
+
+h3_oneshot_unsized_stream_bodies(Config) ->
+    Url = tls_url(?config(server_port, Config), <<"/echo">>),
+    ok = repeat_h3_bodies(Url, fun(Body) -> {stream, chunk_iterator(Body)} end),
+    assert_no_quic_timeout().
+
+%% Each body above the stream window of the peer fails. The connections
+%% of those requests leave no timer in the caller, so the next request
+%% in the same process succeeds.
+h3_oneshot_after_window_failures(Config) ->
+    Url = tls_url(?config(server_port, Config), <<"/echo">>),
+    Large = rand:bytes(4000000),
+    ok = lists:foreach(
+        fun(_) ->
+            ?assertEqual(
+                {error, {stream_error, {flow_control, {stream_window, ?H3_STREAM_WINDOW}}}},
+                h3_post(Url, Large)
+            )
+        end,
+        lists:seq(1, 40)
+    ),
+    Body = rand:bytes(40000),
+    ?assertMatch({ok, #{status := 200, body := Body}}, h3_post(Url, Body)),
+    assert_no_quic_timeout().
+
+%% A caller that owns a QUIC connection of its own keeps its timer
+%% messages across a oneshot request.
+h3_oneshot_keeps_caller_quic_messages(Config) ->
+    Url = tls_url(?config(server_port, Config), <<"/echo">>),
+    self() ! {quic_timeout, path_validation},
+    Body = rand:bytes(100),
+    ?assertMatch({ok, #{status := 200, body := Body}}, h3_post(Url, Body)),
+    receive
+        {quic_timeout, path_validation} -> ok
+    after 0 -> ct:fail("the request took a QUIC message of the caller")
+    end.
+
+%% An iterator that raises gives the error of a failing source on a
+%% shared HTTP/2 connection, and the caller lives on.
+h3_oneshot_iterator_raise_is_body_error(Config) ->
+    Url = tls_url(?config(server_port, Config), <<"/echo">>),
+    Raising = fun() -> erlang:error(h3_source_boom) end,
+    Iterator = fun() -> {ok, <<"first">>, Raising} end,
+    ?assertMatch(
+        {error, {body_error, {iterator, {h3_source_boom, [_ | _]}}}},
+        h3_post(Url, {stream, Iterator})
+    ).
+
+h3_oneshot_progress_raise_is_body_error(Config) ->
+    Url = tls_url(?config(server_port, Config), <<"/echo">>),
+    Result = nhttpc:post(Url, {stream, chunk_iterator(rand:bytes(100))}, #{
+        versions => [http3],
+        timeouts => #{request => ?H3_TIMEOUT_MS},
+        on_upload_progress => fun(_Sent, _Total) -> exit(h3_progress_boom) end
+    }),
+    ?assertEqual({error, {body_error, {iterator, h3_progress_boom}}}, Result).
+
+repeat_h3_bodies(Url, ToRequestBody) ->
+    lists:foreach(
+        fun(Size) ->
+            Body = rand:bytes(Size),
+            lists:foreach(
+                fun(N) ->
+                    Result = h3_post(Url, ToRequestBody(Body)),
+                    ?assertMatch(
+                        {{ok, #{status := 200, body := Body}}, _, _}, {Result, Size, N}
+                    )
+                end,
+                lists:seq(1, ?H3_REPEATS)
+            )
+        end,
+        ?H3_BODY_SIZES
+    ).
+
+h3_post(Url, Body) ->
+    nhttpc:post(Url, Body, #{
+        versions => [http3], timeouts => #{request => ?H3_TIMEOUT_MS}
+    }).
+
+chunk_iterator(<<Chunk:?H3_CHUNK/binary, Rest/binary>>) ->
+    fun() -> {ok, Chunk, chunk_iterator(Rest)} end;
+chunk_iterator(<<>>) ->
+    fun() -> fin end;
+chunk_iterator(Last) ->
+    fun() -> {ok, Last, chunk_iterator(<<>>)} end.
+
+%% A timer that a request left armed fires within a PTO, well under a
+%% second on loopback.
+assert_no_quic_timeout() ->
+    receive
+        {quic_timeout, _} = Leaked -> ct:fail({leaked_timer, Leaked})
+    after 1000 -> ok
+    end.
 
 %%%-----------------------------------------------------------------------------
 %%% HELPERS — ITERATORS / PROGRESS

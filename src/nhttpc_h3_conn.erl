@@ -722,12 +722,12 @@ open_h3_request_noflush(
                                         Data
                                     )
                             end;
-                        {error, Reason} ->
+                        {error, Reason, Ctx2} ->
                             ok = reject_send(StreamRef, CallerPid, {send_error, Reason}, Data),
-                            {error, Reason, Data#h3_data{ctx = Ctx1, h3_conn = H3Conn1}};
-                        {close, Code} ->
+                            {error, Reason, Data#h3_data{ctx = Ctx2, h3_conn = H3Conn1}};
+                        {close, Code, Ctx2} ->
                             fail_all_requests(Data, {h3_connection_error, Code}),
-                            ok = nquic_lib:shutdown(Ctx1, Code, <<>>),
+                            ok = nquic_lib:shutdown(Ctx2, Code, <<>>),
                             exit({error, {h3_connection_error, Code}})
                     end;
                 {error, Reason} ->
@@ -797,12 +797,12 @@ send_h3_body_noflush(
                         stream_index = StreamIndex#{StreamId => StreamRef}
                     },
                     {ok, start_request_timeout_checker(Data1)};
-                {error, Reason} ->
+                {error, Reason, Ctx2} ->
                     ok = reject_send(StreamRef, CallerPid, {send_error, Reason}, Data),
-                    {error, Reason, Data#h3_data{ctx = Ctx, h3_conn = H3Conn2}};
-                {close, Code} ->
+                    {error, Reason, Data#h3_data{ctx = Ctx2, h3_conn = H3Conn2}};
+                {close, Code, Ctx2} ->
                     fail_all_requests(Data, {h3_connection_error, Code}),
-                    ok = nquic_lib:shutdown(Ctx, Code, <<>>),
+                    ok = nquic_lib:shutdown(Ctx2, Code, <<>>),
                     exit({error, {h3_connection_error, Code}})
             end;
         {error, Reason} ->
@@ -987,12 +987,12 @@ run_codec_actions(Actions, H3Events, #h3_data{ctx = Ctx} = Data) ->
     case nhttpc_h3:execute_actions_noflush(Ctx, Actions) of
         {ok, Ctx1} ->
             process_h3_events(H3Events, Data#h3_data{ctx = Ctx1});
-        {error, Reason} ->
+        {error, Reason, _Ctx1} ->
             fail_all_requests(Data, {send_error, Reason}),
             exit({error, Reason});
-        {close, Code} ->
+        {close, Code, Ctx1} ->
             fail_all_requests(Data, {h3_connection_error, Code}),
-            ok = nquic_lib:shutdown(Ctx, Code, <<>>),
+            ok = nquic_lib:shutdown(Ctx1, Code, <<>>),
             exit({error, {h3_connection_error, Code}})
     end.
 

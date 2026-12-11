@@ -116,7 +116,11 @@
     h3_poolless_post/1,
     h3_poolless_streaming_upload/1,
     h3_poolless_large_data_frames/1,
-    h3_poolless_body_above_limit_gets_413/1
+    h3_poolless_body_above_limit_gets_413/1,
+    h3_poolless_reserved_uni_stream_is_stopped/1,
+    h3_poolless_server_bidi_stream_closes_connection/1,
+    h3_poolless_held_response_times_out/1,
+    h3_poolless_peer_close_is_closed/1
 ]).
 
 %% Pool idle timeout integration
@@ -213,7 +217,11 @@ groups() ->
             h3_poolless_post,
             h3_poolless_streaming_upload,
             h3_poolless_large_data_frames,
-            h3_poolless_body_above_limit_gets_413
+            h3_poolless_body_above_limit_gets_413,
+            h3_poolless_reserved_uni_stream_is_stopped,
+            h3_poolless_server_bidi_stream_closes_connection,
+            h3_poolless_held_response_times_out,
+            h3_poolless_peer_close_is_closed
         ]},
         {pool_idle, [sequence], [
             pool_idle_close_notification,
@@ -1118,6 +1126,101 @@ h3_poolless_body_above_limit_gets_413(Config) ->
     ?assertEqual(200, maps:get(status, Resp)),
     nhttpc_test_server:stop(ServerPid),
     ok.
+
+%% RFC 9114 Section 6.2: the client aborts the read of a stream of a
+%% reserved type with H3_STREAM_CREATION_ERROR, and serves the request.
+h3_poolless_reserved_uni_stream_is_stopped(Config) ->
+    {ok, Peer, Port} = nhttpc_h3_raw_peer:start(
+        proplists:get_value(certfile, Config), proplists:get_value(keyfile, Config), reserved_uni
+    ),
+    Result = nhttpc:get(h3_url(Port, <<"/reserved">>), #{versions => [http3]}),
+    ?assertMatch({ok, #{status := 200}}, Result),
+    receive
+        {nhttpc_h3_raw_peer, Peer, {reserved_uni, UniId}} ->
+            receive
+                {nhttpc_h3_raw_peer, Peer, {stop_sending, StoppedId, Code}} ->
+                    ?assertEqual({UniId, 16#0103}, {StoppedId, Code})
+            after 3000 -> ct:fail("the reserved stream was not stopped")
+            end
+    after 3000 -> ct:fail("the peer opened no reserved stream")
+    end,
+    nhttpc_h3_raw_peer:stop(Peer).
+
+%% RFC 9114 Section 6.1: a server-initiated bidi stream is a connection
+%% error of type H3_STREAM_CREATION_ERROR. A oneshot HTTP/3 request runs
+%% in a process of its own, so the trace follows spawns.
+h3_poolless_server_bidi_stream_closes_connection(Config) ->
+    {ok, Peer, Port} = nhttpc_h3_raw_peer:start(
+        proplists:get_value(certfile, Config), proplists:get_value(keyfile, Config), server_bidi
+    ),
+    {module, nquic_lib} = code:ensure_loaded(nquic_lib),
+    1 = erlang:trace_pattern({nquic_lib, close, 2}, true, [global]),
+    1 = erlang:trace(self(), true, [call, set_on_spawn, {tracer, trace_forwarder(self())}]),
+    Result = nhttpc:get(h3_url(Port, <<"/bidi">>), #{
+        versions => [http3], timeouts => #{request => 3000}
+    }),
+    erlang:trace(self(), false, [call, set_on_spawn]),
+    erlang:trace_pattern({nquic_lib, close, 2}, false, [global]),
+    ?assertEqual(
+        {error, {protocol_error, http3, {h3, h3_stream_creation_error}}}, Result
+    ),
+    receive
+        {trace, _Pid, call, {nquic_lib, close, [_Ctx, #{error_code := Code} = CloseOpts]}} ->
+            ?assertEqual({16#0103, application}, {Code, maps:get(scope, CloseOpts)})
+    after 1000 -> ct:fail("no CONNECTION_CLOSE with an application error code")
+    end,
+    receive
+        {nhttpc_h3_raw_peer, Peer, connection_closed} -> ok
+    after 3000 -> ct:fail("the peer saw no CONNECTION_CLOSE")
+    end,
+    nhttpc_h3_raw_peer:stop(Peer).
+
+%% The peer never ends the response. The request ends at its timeout with
+%% the error that HTTP/1.1 and HTTP/2 give.
+h3_poolless_held_response_times_out(Config) ->
+    {ok, Peer, Port} = nhttpc_h3_raw_peer:start(
+        proplists:get_value(certfile, Config), proplists:get_value(keyfile, Config), hold_response
+    ),
+    Result = nhttpc:get(h3_url(Port, <<"/held">>), #{
+        versions => [http3], timeouts => #{request => 500}
+    }),
+    ?assertEqual({error, {timeout, request}}, Result),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+%% A peer that closes the connection before the response ends gives the
+%% error of a connection closed mid-request on HTTP/1.1 and HTTP/2.
+h3_poolless_peer_close_is_closed(Config) ->
+    {ok, Peer, Port} = nhttpc_h3_raw_peer:start(
+        proplists:get_value(certfile, Config), proplists:get_value(keyfile, Config), hold_response
+    ),
+    Self = self(),
+    Url = h3_url(Port, <<"/held">>),
+    spawn_link(fun() ->
+        Self !
+            {held_result, nhttpc:get(Url, #{versions => [http3], timeouts => #{request => 5000}})}
+    end),
+    receive
+        {nhttpc_h3_raw_peer, Peer, {request, _StreamId, fin}} -> ok
+    after 3000 -> ct:fail("the request did not reach the peer")
+    end,
+    ok = nhttpc_h3_raw_peer:drain(Peer),
+    receive
+        {held_result, Result} -> ?assertEqual({error, {connect_error, closed}}, Result)
+    after 3000 -> ct:fail("the request did not end after the peer closed")
+    end,
+    nhttpc_h3_raw_peer:stop(Peer).
+
+%% A process receives no trace message for its own calls, so a linked
+%% process forwards them.
+trace_forwarder(Owner) ->
+    spawn_link(fun() -> forward_traces(Owner) end).
+
+forward_traces(Owner) ->
+    receive
+        Trace ->
+            Owner ! Trace,
+            forward_traces(Owner)
+    end.
 
 h3_url(Port, Path) ->
     iolist_to_binary([<<"https://127.0.0.1:">>, integer_to_binary(Port), Path]).

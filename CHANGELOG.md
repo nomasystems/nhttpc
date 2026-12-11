@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3: stop server uni streams of an unknown type (RFC 9114 Section 6.2).
 - HTTP/3: close the connection on a server-initiated bidi stream
   (RFC 9114 Section 6.1).
+- HTTP/3: a oneshot request body above one congestion window no longer
+  stalls.
+- HTTP/3: a oneshot request runs in its own process and leaves no QUIC
+  message in the mailbox of the caller.
+- HTTP/3: oneshot errors after connect match HTTP/1.1 and HTTP/2.
 
 ## [1.3.0] - 2026-12-02
 

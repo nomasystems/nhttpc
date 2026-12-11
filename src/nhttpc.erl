@@ -420,6 +420,13 @@ still held sends RST_STREAM and answers
 or an iterator returns
 `{invalid_request, stream_body_requires_shared_connection}`.
 
+A oneshot HTTP/3 request runs in a process of its own, one for each
+request. That process owns the QUIC connection, runs the source and
+calls `on_upload_progress`. An iterator that waits for messages gets
+them in that process. The caller gets the result only. A source or an
+`on_upload_progress` that raises gives `{body_error, {iterator, Reason}}`,
+with `Reason` the exit reason of a process that raises the same way.
+
 ## Cookie jar
 
 ```erlang
