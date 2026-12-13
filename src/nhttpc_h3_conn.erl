@@ -67,7 +67,10 @@ Performance characteristics:
     idle_timeout => timeout(),
     otel => boolean() | #{traces => boolean(), metrics => boolean()},
     conn_ets => ets:tid(),
-    stream_slots => nhttpc_stream_slots:slots()
+    stream_slots => nhttpc_stream_slots:slots(),
+    verify => verify_none | verify_peer,
+    cacerts => [public_key:der_encoded()],
+    cacertfile => file:filename()
 }.
 
 -type send_item() :: {reference(), nhttp_lib:request(), pid(), nhttpc_conn:send_opts()}.
@@ -100,7 +103,8 @@ Performance characteristics:
 -record(held, {
     frames = [] :: [{iodata(), nhttp_h3:fin()}],
     body = none :: none | binary(),
-    deadline = infinity :: integer() | infinity
+    deadline = infinity :: integer() | infinity,
+    slot = false :: boolean()
 }).
 
 -record(h3_data, {
@@ -285,13 +289,8 @@ init({Parent, Opts}) ->
 
     proc_lib:init_ack(Parent, {ok, Self}),
 
-    QConnOpts = #{
-        tls => #{alpn => [<<"h3">>], verify => verify_none},
-        idle_timeout => quic_idle_timeout(IdleTimeout)
-    },
     HostStr = binary_to_list(NormalizedHost),
-
-    case nquic:connect(HostStr, Port, QConnOpts#{timeout => ConnectTimeout}) of
+    case connect_quic(HostStr, Port, Opts, quic_idle_timeout(IdleTimeout), ConnectTimeout) of
         {ok, Ctx0} ->
             HandshakeSocket = nquic_lib:ctx_socket(Ctx0),
             {Ctx1, OldSocket} =
@@ -306,6 +305,15 @@ init({Parent, Opts}) ->
             emit_connect_error(Data, Reason),
             notify_pool_error(Data, Reason),
             exit({shutdown, Reason})
+    end.
+
+-spec connect_quic(string(), inet:port_number(), conn_opts(), timeout(), timeout()) ->
+    {ok, nquic:ctx()} | {error, nhttpc_error:any_reason()}.
+connect_quic(HostStr, Port, Opts, IdleTimeout, ConnectTimeout) ->
+    maybe
+        {ok, Tls} ?= nhttpc_h3:client_tls_opts(Opts),
+        QConnOpts = #{tls => Tls, idle_timeout => IdleTimeout, timeout => ConnectTimeout},
+        nquic:connect(HostStr, Port, QConnOpts)
     end.
 
 -spec system_code_change({atom(), #h3_data{}}, module(), term(), term()) ->
@@ -844,9 +852,21 @@ stop_held_body(_StreamId, Data) ->
 store_held(StreamId, Box, #h3_data{held = Held} = Data) ->
     Data#h3_data{held = Held#{StreamId => Box}}.
 
+-doc """
+Forget what a stream holds. A stream whose response ended before its body
+holds the stream slot of its request, and gives it back here.
+""".
 -spec drop_held(nhttp_lib:stream_id(), #h3_data{}) -> #h3_data{}.
 drop_held(StreamId, #h3_data{held = Held} = Data) ->
-    Data#h3_data{held = maps:remove(StreamId, Held)}.
+    case maps:take(StreamId, Held) of
+        {#held{slot = true}, Rest} ->
+            ok = release_stream_slot(Data),
+            Data#h3_data{held = Rest};
+        {#held{slot = false}, Rest} ->
+            Data#h3_data{held = Rest};
+        error ->
+            Data
+    end.
 
 -doc """
 End a stream whose send failed for a reason other than flow control. A
@@ -1241,16 +1261,31 @@ close_ctx(Ctx) ->
 -spec complete_request(reference(), nhttp_lib:stream_id() | undefined, #h3_data{}) ->
     #h3_data{}.
 complete_request(Ref, undefined, #h3_data{requests = Requests} = Data) ->
-    release_stream_slot(Data),
+    ok = release_stream_slot(Data),
     Data#h3_data{requests = maps:remove(Ref, Requests)};
 complete_request(
     Ref, StreamId, #h3_data{requests = Requests, stream_index = StreamIndex} = Data
 ) ->
-    release_stream_slot(Data),
-    Data#h3_data{
+    release_slot_or_hand_to_body(StreamId, Data#h3_data{
         requests = maps:remove(Ref, Requests),
         stream_index = maps:remove(StreamId, StreamIndex)
-    }.
+    }).
+
+-doc """
+Give the stream slot of an ended request back, unless its body still
+sends (RFC 9114 Section 4.1.2). The stream is then open, and the peer
+counts it against MAX_STREAMS, so the held body takes the slot and
+`drop_held/2` gives it back when the body ends or the stream is reset.
+""".
+-spec release_slot_or_hand_to_body(nhttp_lib:stream_id(), #h3_data{}) -> #h3_data{}.
+release_slot_or_hand_to_body(StreamId, #h3_data{held = Held} = Data) ->
+    case Held of
+        #{StreamId := Box} ->
+            Data#h3_data{held = Held#{StreamId := Box#held{slot = true}}};
+        #{} ->
+            ok = release_stream_slot(Data),
+            Data
+    end.
 
 -spec deliver_body_chunk(
     reference(),

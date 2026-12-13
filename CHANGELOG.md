@@ -7,9 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- HTTP/3: with `http3` and a TCP version in `versions`, a failed QUIC
+  connect falls back to TLS over TCP on `oneshot`, `nhttpc:open/2` and
+  pools (RFC 9114 Section 3.1). A pool uses TCP for every later
+  connection after one connection fails before it is ready.
+
 ### Changed
 
 - Require `nhttp_lib` 2.3.0, which requires `nquic` 1.3.0.
+- HTTP/3 verifies the server certificate and host name, with the
+  defaults of HTTP/1.1 and HTTP/2, and uses the `tls` option. A caller
+  that reaches a server with a self-signed certificate over HTTP/3 must
+  pass `tls => #{cacertfile => File}` or `tls => #{verify => verify_none}`.
+- With `http3` in `versions`, the `tls` keys that QUIC cannot honor
+  (`certfile`, `keyfile`, `certs_keys`, `server_name_indication`,
+  `wildcard_hostname`, `supported_groups`, a non-empty `extra`) give
+  `{invalid_opts, {http3_tls_option, Key}}`.
+
+### Security
+
+- HTTP/3 connections no longer skip certificate verification. Before,
+  every HTTP/3 connect used `verify_none` and ignored the `tls` option.
 
 ### Fixed
 
@@ -34,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3: a send that QUIC refuses for a reason other than flow control
   fails only its request, with `{stream_error, {protocol, Reason}}`.
 - `nhttpc:open/2` with `http3` in `versions` opens an HTTP/3 connection.
+- HTTP/3: a pooled request whose body outlives its response holds its
+  stream slot until the body ends or the stream is reset. Before, the
+  pool counted a free slot on a stream that was still open.
 
 ## [1.3.0] - 2026-12-02
 

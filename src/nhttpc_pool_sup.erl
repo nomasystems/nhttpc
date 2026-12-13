@@ -165,7 +165,7 @@ init({Ref, Opts}) ->
 
     ConnSupSpec = #{
         id => nhttpc_pool_conn_sup,
-        start => {nhttpc_pool_conn_sup, start_link, [Tab, Opts]},
+        start => {nhttpc_pool_conn_sup, start_link, [Tab]},
         type => supervisor,
         shutdown => 5000
     },

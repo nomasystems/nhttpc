@@ -62,7 +62,16 @@
     cancel_unresponsive_worker_kills_after_timeout/1,
     cancel_unresponsive_ws_kills_after_timeout/1,
     cancel_dead_ws_handle_is_noop/1,
-    close_unresponsive_connection_kills_after_timeout/1
+    close_unresponsive_connection_kills_after_timeout/1,
+    h3_oneshot_without_tls_option_fails/1,
+    h3_oneshot_with_test_ca_succeeds/1,
+    h3_oneshot_hostname_mismatch_fails/1,
+    h3_open_without_tls_option_fails/1,
+    h3_open_with_test_ca_succeeds/1,
+    h3_open_hostname_mismatch_fails/1,
+    h3_tls_keys_quic_cannot_honor_are_refused/1,
+    h3_oneshot_falls_back_to_tcp/1,
+    h3_open_falls_back_to_tcp/1
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -75,6 +84,7 @@ suite() ->
 all() ->
     [
         {group, public_api},
+        {group, http3_tls},
         {group, slow_kill}
     ].
 
@@ -114,6 +124,17 @@ groups() ->
             ws_open_runs_full_option_fold,
             cancel_dead_ws_handle_is_noop
         ]},
+        {http3_tls, [sequence], [
+            h3_oneshot_without_tls_option_fails,
+            h3_oneshot_with_test_ca_succeeds,
+            h3_oneshot_hostname_mismatch_fails,
+            h3_open_without_tls_option_fails,
+            h3_open_with_test_ca_succeeds,
+            h3_open_hostname_mismatch_fails,
+            h3_tls_keys_quic_cannot_honor_are_refused,
+            h3_oneshot_falls_back_to_tcp,
+            h3_open_falls_back_to_tcp
+        ]},
         {slow_kill, [sequence], [
             cancel_unresponsive_worker_kills_after_timeout,
             cancel_unresponsive_ws_kills_after_timeout,
@@ -149,12 +170,47 @@ init_per_group(public_api, Config) ->
         {error, Reason} ->
             ct:fail("Failed to start H1 server: ~p", [Reason])
     end;
+init_per_group(http3_tls, Config) ->
+    Conf = filename:join([code:lib_dir(nhttpc), "test", "conf"]),
+    {ok, H3Pid} = nhttp:start_link(public_api_h3, #{
+        port => 0,
+        handler => nhttpc_h3_test_handler,
+        versions => [http3],
+        tls => #{
+            certfile => filename:join(Conf, "server.pem"),
+            keyfile => filename:join(Conf, "server.key")
+        }
+    }),
+    unlink(H3Pid),
+    {ok, H3Port} = nhttp:get_port(H3Pid),
+    {ok, H2Pid} = nhttp:start_link(public_api_h2_only, #{
+        port => 0,
+        handler => nhttp_test_handler,
+        protocols => [http2, http1_1],
+        tls => #{
+            certfile => filename:join(Conf, "server.pem"),
+            keyfile => filename:join(Conf, "server.key")
+        }
+    }),
+    unlink(H2Pid),
+    {ok, H2Port} = nhttp:get_port(H2Pid),
+    [
+        {h3_pid, H3Pid},
+        {h3_port, H3Port},
+        {h2_pid, H2Pid},
+        {h2_port, H2Port},
+        {ca_file, filename:join(Conf, "ca.pem")}
+        | Config
+    ];
 init_per_group(_Group, Config) ->
     Config.
 
 end_per_group(public_api, Config) ->
     nhttpc_test_server:stop(proplists:get_value(server_pid, Config)),
     ok;
+end_per_group(http3_tls, Config) ->
+    nhttpc_test_server:stop(?config(h2_pid, Config)),
+    nhttpc_test_server:stop(?config(h3_pid, Config));
 end_per_group(_Group, _Config) ->
     ok.
 
@@ -541,3 +597,102 @@ responder_loop(LSock) ->
         {error, _} ->
             ok
     end.
+
+%%%-----------------------------------------------------------------------------
+%%% HTTP/3 TLS
+%%%-----------------------------------------------------------------------------
+
+h3_oneshot_without_tls_option_fails(Config) ->
+    ?assertMatch({error, _}, h3_get(<<"127.0.0.1">>, Config, #{})).
+
+h3_oneshot_with_test_ca_succeeds(Config) ->
+    ?assertMatch({ok, #{status := 200}}, h3_get(<<"127.0.0.1">>, Config, test_ca(Config))).
+
+h3_oneshot_hostname_mismatch_fails(Config) ->
+    ?assertMatch({error, _}, h3_get(<<"127.0.0.2">>, Config, test_ca(Config))).
+
+h3_open_without_tls_option_fails(Config) ->
+    ?assertMatch({error, _}, h3_open(<<"127.0.0.1">>, Config, #{})).
+
+h3_open_with_test_ca_succeeds(Config) ->
+    {ok, Conn} = h3_open(<<"127.0.0.1">>, Config, test_ca(Config)),
+    ?assertMatch(#{version := http3}, Conn),
+    ok = nhttpc:close(Conn).
+
+h3_open_hostname_mismatch_fails(Config) ->
+    ?assertMatch({error, _}, h3_open(<<"127.0.0.2">>, Config, test_ca(Config))).
+
+h3_tls_keys_quic_cannot_honor_are_refused(Config) ->
+    Refused = [
+        {certfile, "client.pem"},
+        {keyfile, "client.key"},
+        {certs_keys, []},
+        {server_name_indication, disable},
+        {wildcard_hostname, false},
+        {supported_groups, [x25519]},
+        {extra, [{depth, 2}]}
+    ],
+    Url = h3_url(<<"127.0.0.1">>, ?config(h3_port, Config)),
+    PoolOpts = #{host => <<"127.0.0.1">>, port => ?config(h3_port, Config)},
+    lists:foreach(
+        fun({Key, Value}) ->
+            Opts = #{versions => [http2, http3], tls => #{Key => Value}},
+            Expected = {error, {invalid_opts, {http3_tls_option, Key}}},
+            ?assertEqual(Expected, nhttpc:get(Url, Opts)),
+            ?assertEqual(Expected, nhttpc_opts:normalize_pool(maps:merge(PoolOpts, Opts)))
+        end,
+        Refused
+    ),
+    Passed = #{
+        versions => [http3],
+        tls => #{
+            cacertfile => ?config(ca_file, Config),
+            versions => ['tlsv1.3'],
+            alpn_advertised_protocols => [<<"h2">>],
+            extra => []
+        }
+    },
+    ?assertMatch({ok, #{status := 200}}, nhttpc:get(Url, Passed#{timeouts => h3_timeouts()})).
+
+h3_oneshot_falls_back_to_tcp(Config) ->
+    Url = <<"https://127.0.0.1:", (integer_to_binary(?config(h2_port, Config)))/binary, "/echo">>,
+    Opts = (test_ca(Config))#{versions => [http3, http2], timeouts => fallback_timeouts()},
+    {Micros, Result} = timer:tc(nhttpc, get, [Url, Opts]),
+    ct:log("oneshot fallback took ~b ms", [Micros div 1000]),
+    ?assertMatch({ok, #{status := 200}}, Result),
+    {ok, Req} = nhttpc:url(get, Url),
+    {ok, Handle} = nhttpc:send(Req, Opts),
+    ?assertMatch({ok, #{status := 200}}, nhttpc:await(Handle, 5000)).
+
+h3_open_falls_back_to_tcp(Config) ->
+    Target = #{host => <<"127.0.0.1">>, port => ?config(h2_port, Config)},
+    Opts = (test_ca(Config))#{versions => [http3, http2], timeouts => fallback_timeouts()},
+    {Micros, Result} = timer:tc(nhttpc, open, [Target, Opts]),
+    ct:log("open fallback took ~b ms", [Micros div 1000]),
+    {ok, Conn} = Result,
+    ?assertMatch(#{version := http2}, Conn),
+    Url = <<"https://127.0.0.1:", (integer_to_binary(?config(h2_port, Config)))/binary, "/echo">>,
+    ?assertMatch({ok, #{status := 200}}, nhttpc:get(Url, Opts#{via => {conn, Conn}})),
+    ok = nhttpc:close(Conn).
+
+fallback_timeouts() ->
+    #{connect => 1000, request => 5000}.
+
+h3_get(Host, Config, Extra) ->
+    Url = h3_url(Host, ?config(h3_port, Config)),
+    nhttpc:get(Url, Extra#{versions => [http3], timeouts => h3_timeouts()}).
+
+h3_open(Host, Config, Extra) ->
+    nhttpc:open(
+        #{host => Host, port => ?config(h3_port, Config)},
+        Extra#{versions => [http3], timeouts => h3_timeouts()}
+    ).
+
+h3_url(Host, Port) ->
+    <<"https://", Host/binary, ":", (integer_to_binary(Port))/binary, "/hello">>.
+
+h3_timeouts() ->
+    #{connect => 2000, request => 5000}.
+
+test_ca(Config) ->
+    #{tls => #{cacertfile => ?config(ca_file, Config)}}.

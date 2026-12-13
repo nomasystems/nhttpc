@@ -754,17 +754,28 @@ h3_exchange(Req, Host, Port, Opts, Timeout, MaxResponseSize, IsStreamingBody) ->
     ConnectTimeout = min(nhttpc_opts:timeout(connect, Opts), Timeout),
     HostBin = normalize_h3_host(Host),
     HostStr = binary_to_list(HostBin),
-    ConnectOpts = #{
-        tls => #{alpn => [<<"h3">>], verify => verify_none},
-        idle_timeout => Timeout
-    },
-    case nquic:connect(HostStr, Port, ConnectOpts#{timeout => ConnectTimeout}) of
-        {ok, Ctx} when IsStreamingBody ->
-            close_h3_exchange(nhttpc_stream_send:do_h3_streaming_upload(Ctx, Req, Opts, Timeout));
-        {ok, Ctx} ->
-            close_h3_exchange(do_h3_request(Ctx, Req, Timeout, MaxResponseSize));
-        {error, Reason} ->
-            {error, {connect_error, Reason}}
+    case nhttpc_h3:client_tls_opts(tls_or_empty(Opts)) of
+        {ok, Tls} ->
+            ConnectOpts = #{tls => Tls, idle_timeout => Timeout, timeout => ConnectTimeout},
+            case nquic:connect(HostStr, Port, ConnectOpts) of
+                {ok, Ctx} when IsStreamingBody ->
+                    close_h3_exchange(
+                        nhttpc_stream_send:do_h3_streaming_upload(Ctx, Req, Opts, Timeout)
+                    );
+                {ok, Ctx} ->
+                    close_h3_exchange(do_h3_request(Ctx, Req, Timeout, MaxResponseSize));
+                {error, Reason} ->
+                    {error, {quic_connect, Reason}}
+            end;
+        {error, _} = TlsError ->
+            TlsError
+    end.
+
+-spec tls_or_empty(nhttpc:opts()) -> nhttpc:tls_opts().
+tls_or_empty(Opts) ->
+    case nhttpc_opts:tls(Opts) of
+        undefined -> #{};
+        Tls -> Tls
     end.
 
 -doc """
@@ -793,6 +804,53 @@ h3_close_opts(_Reason) ->
 ) ->
     {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
 do_poolless_request(Req, UrlInfo, EffectiveOpts, Sink) ->
+    Start = erlang:monotonic_time(millisecond),
+    case poolless_exchange(Req, UrlInfo, EffectiveOpts, Sink) of
+        {error, {quic_connect, Reason}} ->
+            tcp_after_quic(Req, UrlInfo, EffectiveOpts, Sink, Start, Reason);
+        Result ->
+            Result1 = maybe_store_cookies(Result, UrlInfo, EffectiveOpts),
+            decompress_unless_sink(Result1, Sink, EffectiveOpts)
+    end.
+
+-doc """
+Run the exchange over TCP when the QUIC connect fails and `versions`
+hold a TCP version (RFC 9114 Section 3.1). The TCP exchange gets the
+request time that the QUIC connect left. A failure after the QUIC connect
+does not come here, because the request can have reached the server.
+""".
+-spec tcp_after_quic(
+    nhttp_lib:request(),
+    nhttpc_url:http_url_info(),
+    nhttpc:opts(),
+    body_sink(),
+    integer(),
+    nhttpc_error:any_reason()
+) ->
+    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
+tcp_after_quic(Req, UrlInfo, Opts, Sink, Start, Reason) ->
+    TcpVersions = nhttpc_opts:versions(Opts) -- [http3],
+    Left = time_left(nhttpc_opts:timeout(request, Opts), Start),
+    case TcpVersions =/= [] andalso Left =/= 0 of
+        true ->
+            Timeouts = maps:get(timeouts, Opts, #{}),
+            TcpOpts = Opts#{versions => TcpVersions, timeouts => Timeouts#{request => Left}},
+            do_poolless_request(Req, UrlInfo, TcpOpts, Sink);
+        false ->
+            {error, {connect_error, Reason}}
+    end.
+
+-spec time_left(timeout(), integer()) -> timeout().
+time_left(infinity, _Start) ->
+    infinity;
+time_left(Timeout, Start) ->
+    max(0, Timeout - (erlang:monotonic_time(millisecond) - Start)).
+
+-spec poolless_exchange(
+    nhttp_lib:request(), nhttpc_url:http_url_info(), nhttpc:opts(), body_sink()
+) ->
+    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
+poolless_exchange(Req, UrlInfo, EffectiveOpts, Sink) ->
     #{host := Host, port := Port} = UrlInfo,
     WireTransport = nhttpc_opts:request_transport(UrlInfo, EffectiveOpts),
     Timeout = nhttpc_opts:timeout(request, EffectiveOpts),
@@ -803,34 +861,31 @@ do_poolless_request(Req, UrlInfo, EffectiveOpts, Sink) ->
         max_response_size, EffectiveOpts, ?DEFAULT_MAX_RESPONSE_SIZE
     ),
     IsStreamingBody = is_streaming_body(maps:get(body, ReqWithCookies, <<>>)),
-    Result =
-        case WireTransport of
-            quic ->
-                do_poolless_h3_exchange(
-                    ReqWithCookies,
-                    Host,
-                    Port,
-                    EffectiveOpts,
-                    Timeout,
-                    MaxResponseSize,
-                    Sink,
-                    IsStreamingBody
-                );
-            _ ->
-                do_poolless_tcp_exchange(
-                    ReqWithCookies,
-                    Host,
-                    Port,
-                    Transport,
-                    EffectiveOpts,
-                    Timeout,
-                    MaxResponseSize,
-                    Sink,
-                    IsStreamingBody
-                )
-        end,
-    Result1 = maybe_store_cookies(Result, UrlInfo, EffectiveOpts),
-    decompress_unless_sink(Result1, Sink, EffectiveOpts).
+    case WireTransport of
+        quic ->
+            do_poolless_h3_exchange(
+                ReqWithCookies,
+                Host,
+                Port,
+                EffectiveOpts,
+                Timeout,
+                MaxResponseSize,
+                Sink,
+                IsStreamingBody
+            );
+        _ ->
+            do_poolless_tcp_exchange(
+                ReqWithCookies,
+                Host,
+                Port,
+                Transport,
+                EffectiveOpts,
+                Timeout,
+                MaxResponseSize,
+                Sink,
+                IsStreamingBody
+            )
+    end.
 
 -spec normalize_tls_map(nhttpc:tls_opts()) -> map().
 normalize_tls_map(Tls) ->

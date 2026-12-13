@@ -1054,7 +1054,7 @@ h3_poolless_get(Config) ->
     Url = iolist_to_binary([
         <<"https://127.0.0.1:">>, integer_to_binary(Port), <<"/hello">>
     ]),
-    {ok, Resp} = nhttpc:get(Url, #{versions => [http3]}),
+    {ok, Resp} = nhttpc:get(Url, #{versions => [http3], tls => h3_tls()}),
     ?assertEqual(200, maps:get(status, Resp)),
     ?assertEqual(<<"Hello!">>, maps:get(body, Resp, <<>>)),
     ok.
@@ -1066,7 +1066,7 @@ h3_poolless_post(Config) ->
         <<"https://127.0.0.1:">>, integer_to_binary(Port), <<"/echo">>
     ]),
     Body = <<"H3 poolless POST test body">>,
-    {ok, Resp} = nhttpc:post(Url, Body, #{versions => [http3]}),
+    {ok, Resp} = nhttpc:post(Url, Body, #{versions => [http3], tls => h3_tls()}),
     ?assertEqual(200, maps:get(status, Resp)),
     ?assertEqual(Body, maps:get(body, Resp, <<>>)),
     ok.
@@ -1084,7 +1084,8 @@ h3_poolless_streaming_upload(Config) ->
     ok = file:write_file(TestFile, TestContent),
     Result = nhttpc:post(Url, <<>>, #{
         body_from => {file, TestFile},
-        versions => [http3]
+        versions => [http3],
+        tls => h3_tls()
     }),
     ?assertMatch({ok, _}, Result),
     {ok, Resp} = Result,
@@ -1096,7 +1097,7 @@ h3_poolless_streaming_upload(Config) ->
 %% Every DATA frame of the response is above 16384 octets.
 h3_poolless_large_data_frames(Config) ->
     Port = proplists:get_value(server_port, Config),
-    {ok, Resp} = nhttpc:get(h3_url(Port, <<"/stream-big">>), #{versions => [http3]}),
+    {ok, Resp} = nhttpc:get(h3_url(Port, <<"/stream-big">>), #{versions => [http3], tls => h3_tls()}),
     Expected = iolist_to_binary([
         binary:copy(<<"a">>, 20000), binary:copy(<<"b">>, 20000), binary:copy(<<"c">>, 20000)
     ]),
@@ -1120,9 +1121,9 @@ h3_poolless_body_above_limit_gets_413(Config) ->
     unlink(ServerPid),
     {ok, Port} = nhttp:get_port(ServerPid),
     Url = h3_url(Port, <<"/echo">>),
-    Result = nhttpc:post(Url, binary:copy(<<"x">>, 4096), #{versions => [http3]}),
+    Result = nhttpc:post(Url, binary:copy(<<"x">>, 4096), #{versions => [http3], tls => h3_tls()}),
     ?assertMatch({ok, #{status := 413}}, Result),
-    {ok, Resp} = nhttpc:post(Url, <<"small">>, #{versions => [http3]}),
+    {ok, Resp} = nhttpc:post(Url, <<"small">>, #{versions => [http3], tls => h3_tls()}),
     ?assertEqual(200, maps:get(status, Resp)),
     nhttpc_test_server:stop(ServerPid),
     ok.
@@ -1133,7 +1134,7 @@ h3_poolless_reserved_uni_stream_is_stopped(Config) ->
     {ok, Peer, Port} = nhttpc_h3_raw_peer:start(
         proplists:get_value(certfile, Config), proplists:get_value(keyfile, Config), reserved_uni
     ),
-    Result = nhttpc:get(h3_url(Port, <<"/reserved">>), #{versions => [http3]}),
+    Result = nhttpc:get(h3_url(Port, <<"/reserved">>), #{versions => [http3], tls => h3_tls()}),
     ?assertMatch({ok, #{status := 200}}, Result),
     receive
         {nhttpc_h3_raw_peer, Peer, {reserved_uni, UniId}} ->
@@ -1157,7 +1158,7 @@ h3_poolless_server_bidi_stream_closes_connection(Config) ->
     1 = erlang:trace_pattern({nquic_lib, close, 2}, true, [global]),
     1 = erlang:trace(self(), true, [call, set_on_spawn, {tracer, trace_forwarder(self())}]),
     Result = nhttpc:get(h3_url(Port, <<"/bidi">>), #{
-        versions => [http3], timeouts => #{request => 3000}
+        versions => [http3], tls => h3_tls(), timeouts => #{request => 3000}
     }),
     erlang:trace(self(), false, [call, set_on_spawn]),
     erlang:trace_pattern({nquic_lib, close, 2}, false, [global]),
@@ -1182,7 +1183,7 @@ h3_poolless_held_response_times_out(Config) ->
         proplists:get_value(certfile, Config), proplists:get_value(keyfile, Config), hold_response
     ),
     Result = nhttpc:get(h3_url(Port, <<"/held">>), #{
-        versions => [http3], timeouts => #{request => 500}
+        versions => [http3], tls => h3_tls(), timeouts => #{request => 500}
     }),
     ?assertEqual({error, {timeout, request}}, Result),
     nhttpc_h3_raw_peer:stop(Peer).
@@ -1197,7 +1198,10 @@ h3_poolless_peer_close_is_closed(Config) ->
     Url = h3_url(Port, <<"/held">>),
     spawn_link(fun() ->
         Self !
-            {held_result, nhttpc:get(Url, #{versions => [http3], timeouts => #{request => 5000}})}
+            {held_result,
+                nhttpc:get(Url, #{
+                    versions => [http3], tls => h3_tls(), timeouts => #{request => 5000}
+                })}
     end),
     receive
         {nhttpc_h3_raw_peer, Peer, {request, _StreamId, fin}} -> ok
@@ -1314,3 +1318,6 @@ pool_request_after_idle_reconnect(Config) ->
     exit(PoolSup, shutdown),
     timer:sleep(100),
     ok.
+
+h3_tls() ->
+    #{cacertfile => filename:join([code:lib_dir(nhttpc), "test", "conf", "ca.pem"])}.

@@ -55,6 +55,13 @@ header-to-response conversion is needed.
 ]).
 
 %%%-----------------------------------------------------------------------------
+%% EXPORTS - TLS
+%%%-----------------------------------------------------------------------------
+-export([
+    client_tls_opts/1
+]).
+
+%%%-----------------------------------------------------------------------------
 %% EXPORTS - PEER STREAMS
 %%%-----------------------------------------------------------------------------
 -export([
@@ -62,6 +69,11 @@ header-to-response conversion is needed.
     stop_if_ignored/4,
     stop_stream_read/3
 ]).
+
+%%%-----------------------------------------------------------------------------
+%% INCLUDES
+%%%-----------------------------------------------------------------------------
+-include_lib("public_key/include/public_key.hrl").
 
 %%%-----------------------------------------------------------------------------
 %% TYPES
@@ -390,3 +402,42 @@ stop_stream_read(Ctx, StreamId, Code) ->
         {ok, Ctx1} -> Ctx1;
         {error, stream_not_found} -> Ctx
     end.
+
+%%%-----------------------------------------------------------------------------
+%% TLS
+%%%-----------------------------------------------------------------------------
+-doc """
+The TLS options of a QUIC connect, from the `tls` option of the caller
+or from connection options that carry its keys at the top level. The
+defaults are those of HTTP/1.1 and HTTP/2: `verify_peer`, and the CA
+certificates of the system when the caller gives neither `cacerts` nor
+`cacertfile`. The nquic client reads `cacerts` only, so a `cacertfile`
+is read here. An unreadable file is the `tls_error` of HTTP/1.1 and
+HTTP/2.
+""".
+-spec client_tls_opts(map()) ->
+    {ok, nquic:client_tls_opts()} | {error, {tls_error, nhttpc:tls_reason()}}.
+client_tls_opts(Opts) ->
+    Verify = maps:get(verify, Opts, verify_peer),
+    case ca_certs(Verify, Opts) of
+        {ok, CaCerts} ->
+            {ok, #{alpn => [<<"h3">>], verify => Verify, cacerts => CaCerts}};
+        {error, _} = Error ->
+            Error
+    end.
+
+-spec ca_certs(verify_none | verify_peer, map()) ->
+    {ok, [public_key:der_encoded()]} | {error, {tls_error, nhttpc:tls_reason()}}.
+ca_certs(verify_none, _Opts) ->
+    {ok, []};
+ca_certs(verify_peer, #{cacerts := CaCerts}) ->
+    {ok, CaCerts};
+ca_certs(verify_peer, #{cacertfile := File}) ->
+    case file:read_file(File) of
+        {ok, Pem} ->
+            {ok, [Der || {'Certificate', Der, not_encrypted} <- public_key:pem_decode(Pem)]};
+        {error, Posix} ->
+            nhttpc_error:tls_error({options, {cacertfile, File, {error, Posix}}})
+    end;
+ca_certs(verify_peer, _Opts) ->
+    {ok, [Der || #cert{der = Der} <- public_key:cacerts_get()]}.

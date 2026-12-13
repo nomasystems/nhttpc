@@ -144,6 +144,8 @@
     h3_small_stream_window_peer/1,
     h3_held_body_gets_413/1,
     h3_early_response_keeps_sending/1,
+    h3_body_after_response_holds_the_slot/1,
+    h3_body_end_after_response_frees_the_slot/1,
     h3_body_after_response_meets_deadline/1,
     h3_peer_reset_stops_held_body/1
 ]).
@@ -263,7 +265,9 @@ groups() ->
             h3_held_body_gets_413,
             h3_early_response_keeps_sending,
             h3_body_after_response_meets_deadline,
-            h3_peer_reset_stops_held_body
+            h3_peer_reset_stops_held_body,
+            h3_body_after_response_holds_the_slot,
+            h3_body_end_after_response_frees_the_slot
         ]},
         {faults, [], [
             h3_goaway_drains,
@@ -438,6 +442,7 @@ h3_pool_integration(Config) ->
     Opts = #{
         host => <<"127.0.0.1">>,
         port => Port,
+        cacertfile => ca_file(),
         pool_mgr => MockMgr,
         connect_timeout => 5000,
         request_timeout => 30000,
@@ -689,6 +694,7 @@ h3_request_timeout(Config) ->
     Opts = #{
         host => <<"127.0.0.1">>,
         port => Port,
+        cacertfile => ca_file(),
         connect_timeout => 5000,
         request_timeout => 500,
         idle_timeout => 60000
@@ -1642,7 +1648,7 @@ h3_pool_body_above_window(Config) ->
         host => <<"127.0.0.1">>,
         port => Port,
         versions => [http3],
-        tls => #{verify => verify_none},
+        tls => #{cacertfile => ca_file()},
         size => 1,
         max_overflow => 0
     }),
@@ -1661,7 +1667,7 @@ h3_conn_body_above_window(Config) ->
     ),
     {ok, Conn} = nhttpc:open(
         #{host => <<"127.0.0.1">>, port => Port},
-        #{versions => [http3], tls => #{verify => verify_none}}
+        #{versions => [http3], tls => #{cacertfile => ca_file()}}
     ),
     [
         ?assertEqual(digest(Body), echo({conn, Conn}, Port, Body))
@@ -1811,6 +1817,50 @@ h3_body_after_response_meets_deadline(Config) ->
     nhttpc_h3_conn:stop(ConnPid),
     nhttpc_h3_raw_peer:stop(Peer).
 
+%% A stream whose body outlives its response stays open, and the peer
+%% counts it against MAX_STREAMS. The pool slot stays taken until the reset
+%% at the request deadline ends the stream.
+h3_body_after_response_holds_the_slot(Config) ->
+    {Peer, Port} = start_raw_peer(respond_unread, Config),
+    {ConnPid, Slots} = start_slotted_conn(Port, 1000),
+    {ok, Ref} = nhttpc_h3_conn:send_async(ConnPid, echo_req(pattern_body(4194304, 0)), self()),
+    {request, StreamId, nofin} = await_report(Peer, request),
+    ?assertMatch({ok, #{status := 200}}, await_result(ConnPid, Ref)),
+    ?assert(held_sends(ConnPid) > 0),
+    ?assertEqual(1, nhttpc_stream_slots:live(Slots)),
+    ?assertEqual({stream_reset, StreamId, 16#010c}, await_report(Peer, stream_reset)),
+    ?assertEqual(0, nhttpc_stream_slots:live(Slots)),
+    nhttpc_h3_conn:stop(ConnPid),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+h3_body_end_after_response_frees_the_slot(Config) ->
+    {Peer, Port} = start_raw_peer(respond_early, Config),
+    {ConnPid, Slots} = start_slotted_conn(Port, 30000),
+    {ok, Ref} = nhttpc_h3_conn:send_async(ConnPid, echo_req(pattern_body(2097152, 0)), self()),
+    {request, StreamId, nofin} = await_report(Peer, request),
+    ?assertMatch({ok, #{status := 200}}, await_result(ConnPid, Ref)),
+    ?assertEqual({body_end, StreamId, 2097152}, await_report(Peer, body_end)),
+    ok = wait_until(fun() -> held_sends(ConnPid) =:= 0 end),
+    ?assertEqual(0, nhttpc_stream_slots:live(Slots)),
+    nhttpc_h3_conn:stop(ConnPid),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+start_slotted_conn(Port, RequestTimeout) ->
+    Slots = nhttpc_stream_slots:new(),
+    ok = nhttpc_stream_slots:set_cap(Slots, ?H3_SLOT_CAP),
+    Opts = (conn_opts(Port))#{request_timeout => RequestTimeout, stream_slots => Slots},
+    {ok, ConnPid} = nhttpc_h3_conn:start_link(Opts),
+    ok = nhttpc_h3_conn:wait_ready(ConnPid, 10000),
+    ok = nhttpc_stream_slots:reserve(Slots),
+    {ConnPid, Slots}.
+
+await_result(ConnPid, Ref) ->
+    receive
+        {nhttpc_response, ConnPid, Ref, Result} -> Result;
+        {nhttpc_error, ConnPid, Ref, Reason} -> {error, Reason}
+    after 5000 -> ct:fail("no response")
+    end.
+
 %% A peer that resets the response while body octets wait fails the
 %% request, and the client resets its send side at once instead of
 %% holding the body until the deadline.
@@ -1848,7 +1898,12 @@ echo_req(Body) ->
 
 echo(Via, Port, Body) ->
     Url = <<"https://127.0.0.1:", (integer_to_binary(Port))/binary, "/echo">>,
-    Opts = #{via => Via, versions => [http3], timeouts => #{request => 60000}},
+    Opts = #{
+        via => Via,
+        versions => [http3],
+        tls => #{cacertfile => ca_file()},
+        timeouts => #{request => 60000}
+    },
     case nhttpc:post(Url, Body, Opts) of
         {ok, #{status := 200, body := Echo}} -> digest(Echo);
         {ok, #{status := Status}} -> {status, Status};
@@ -1942,10 +1997,14 @@ get_conn(Config) ->
             {ok, ConnPid}
     end.
 
+ca_file() ->
+    filename:join([code:lib_dir(nhttpc), "test", "conf", "ca.pem"]).
+
 conn_opts(Port) ->
     #{
         host => <<"127.0.0.1">>,
         port => Port,
+        cacertfile => ca_file(),
         connect_timeout => 5000,
         request_timeout => 30000,
         idle_timeout => 60000

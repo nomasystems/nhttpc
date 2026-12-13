@@ -672,6 +672,7 @@ h3_conn_opts(Port) ->
     #{
         host => <<"127.0.0.1">>,
         port => Port,
+        cacertfile => filename:join([code:lib_dir(nhttpc), "test", "conf", "ca.pem"]),
         connect_timeout => 5000,
         request_timeout => 30000,
         idle_timeout => 60000

@@ -10,7 +10,7 @@ for a single pool.
 -behaviour(supervisor).
 
 -export([
-    conn_module/1, start_connection/2, start_link/2
+    conn_module/1, start_connection/3, start_conn/2, start_link/1
 ]).
 
 %% Supervisor callbacks
@@ -20,11 +20,10 @@ for a single pool.
 %% API
 %%%-----------------------------------------------------------------------------
 -doc """
-Connection module a pool with these options runs.
-
-The supervisor starts one child type for the life of the pool, so this
-answer is a property of the pool and not of a connection. The pool
-manager reads it once and dispatches every request on it.
+Connection module of the first connection of a pool with these options.
+`nhttpc_h3_conn` when `versions` holds `http3`. A pool that also holds a
+TCP version replaces a connection that fails its QUIC connect with an
+`nhttpc_conn` connection.
 """.
 -spec conn_module(nhttpc:pool_opts()) -> nhttpc_conn | nhttpc_h3_conn.
 conn_module(Opts) ->
@@ -33,24 +32,29 @@ conn_module(Opts) ->
         false -> nhttpc_conn
     end.
 
--doc "Start a new connection under this supervisor.".
--spec start_connection(pid(), nhttpc_conn:conn_opts()) ->
+-doc "Start a new connection of `Module` under this supervisor.".
+-spec start_connection(pid(), nhttpc_conn | nhttpc_h3_conn, map()) ->
     {ok, pid()} | {error, nhttpc_error:any_reason()}.
-start_connection(Sup, ConnOpts) ->
-    supervisor:start_child(Sup, [ConnOpts]).
+start_connection(Sup, Module, ConnOpts) ->
+    supervisor:start_child(Sup, [Module, ConnOpts]).
+
+-doc false.
+-spec start_conn(nhttpc_conn | nhttpc_h3_conn, map()) ->
+    {ok, pid()} | {error, nhttpc_error:any_reason()}.
+start_conn(Module, ConnOpts) ->
+    Module:start_link(ConnOpts).
 
 -doc "Start the connection supervisor.".
--spec start_link(nhttpc_registry:tab(), nhttpc:pool_opts()) ->
-    {ok, pid()} | {error, nhttpc_error:any_reason()}.
-start_link(Tab, Opts) ->
-    supervisor:start_link(?MODULE, {Tab, Opts}).
+-spec start_link(nhttpc_registry:tab()) -> {ok, pid()} | {error, nhttpc_error:any_reason()}.
+start_link(Tab) ->
+    supervisor:start_link(?MODULE, Tab).
 
 %%%-----------------------------------------------------------------------------
 %% SUPERVISOR CALLBACKS
 %%%-----------------------------------------------------------------------------
--spec init({nhttpc_registry:tab(), nhttpc:pool_opts()}) ->
+-spec init(nhttpc_registry:tab()) ->
     {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
-init({Tab, Opts}) ->
+init(Tab) ->
     ok = nhttpc_registry:register_conn_sup(Tab, self()),
 
     SupFlags = #{
@@ -59,10 +63,10 @@ init({Tab, Opts}) ->
         period => 60
     },
 
-    Module = conn_module(Opts),
     ChildSpec = #{
-        id => Module,
-        start => {Module, start_link, []},
+        id => connection,
+        start => {?MODULE, start_conn, []},
+        modules => [nhttpc_conn, nhttpc_h3_conn],
         type => worker,
         restart => temporary,
         shutdown => 5000

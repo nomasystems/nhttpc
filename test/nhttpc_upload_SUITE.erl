@@ -886,7 +886,8 @@ h3_iter_upload(Config) ->
     Iter = list_iterator([<<"h3-a-">>, <<"h3-b-">>, <<"h3-c">>]),
     Result = nhttpc:post(Url, <<>>, #{
         body_from => {iter, Iter},
-        versions => [http3]
+        versions => [http3],
+        tls => h3_tls()
     }),
     ?assertMatch({ok, _}, Result),
     {ok, Resp} = Result,
@@ -908,7 +909,8 @@ h3_explicit_content_length(Config) ->
         {stream, {file, Path}, #{size => Size}},
         #{
             headers => [{<<"content-length">>, integer_to_binary(Size)}],
-            versions => [http3]
+            versions => [http3],
+            tls => h3_tls()
         }
     ),
     ?assertMatch({ok, _}, Result),
@@ -925,7 +927,8 @@ h3_iter_returns_error(Config) ->
     Iter = fun() -> {error, {invalid_stream_body, h3_boom}} end,
     Result = nhttpc:post(Url, <<>>, #{
         body_from => {iter, Iter},
-        versions => [http3]
+        versions => [http3],
+        tls => h3_tls()
     }),
     ?assertMatch({error, {body_error, {iterator, {invalid_stream_body, h3_boom}}}}, Result),
     ok.
@@ -950,7 +953,8 @@ h3_progress_callback(Config) ->
     Result = nhttpc:post(Url, <<>>, #{
         body_from => {file, Path},
         on_upload_progress => Cb,
-        versions => [http3]
+        versions => [http3],
+        tls => h3_tls()
     }),
     ?assertMatch({ok, _}, Result),
     {ok, Resp} = Result,
@@ -1025,6 +1029,7 @@ h3_oneshot_progress_raise_is_body_error(Config) ->
     Url = tls_url(?config(server_port, Config), <<"/echo">>),
     Result = nhttpc:post(Url, {stream, chunk_iterator(rand:bytes(100))}, #{
         versions => [http3],
+        tls => h3_tls(),
         timeouts => #{request => ?H3_TIMEOUT_MS},
         on_upload_progress => fun(_Sent, _Total) -> exit(h3_progress_boom) end
     }),
@@ -1049,7 +1054,7 @@ repeat_h3_bodies(Url, ToRequestBody) ->
 
 h3_post(Url, Body) ->
     nhttpc:post(Url, Body, #{
-        versions => [http3], timeouts => #{request => ?H3_TIMEOUT_MS}
+        versions => [http3], tls => h3_tls(), timeouts => #{request => ?H3_TIMEOUT_MS}
     }).
 
 chunk_iterator(<<Chunk:?H3_CHUNK/binary, Rest/binary>>) ->
@@ -1372,3 +1377,6 @@ find_project_root(Dir) ->
                 false -> find_project_root(Parent)
             end
     end.
+
+h3_tls() ->
+    #{cacertfile => filename:join([code:lib_dir(nhttpc), "test", "conf", "ca.pem"])}.
