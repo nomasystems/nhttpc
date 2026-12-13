@@ -4357,7 +4357,7 @@ h3_trace_collector(Acc) ->
 pool_h3_without_tls_option_fails(Config) ->
     Port = proplists:get_value(server_port, Config),
     Opts = maps:remove(tls, h3_pool_opts(Port, failing_pool_timeouts())),
-    ?assertMatch({error, _}, h3_get_on_new_pool(test_h3_pool_no_tls, Port, Opts)).
+    ?assertEqual({error, {timeout, checkout}}, h3_get_on_new_pool(test_h3_pool_no_tls, Port, Opts)).
 
 pool_h3_with_test_ca_succeeds(Config) ->
     Port = proplists:get_value(server_port, Config),
@@ -4370,7 +4370,9 @@ pool_h3_hostname_mismatch_fails(Config) ->
         host => <<"127.0.0.2">>, tls => #{cacertfile => test_ca_file()}
     },
     Opts = h3_pool_opts(Port, Extra),
-    ?assertMatch({error, _}, h3_get_on_new_pool(test_h3_pool_mismatch, Port, Opts)).
+    ?assertEqual(
+        {error, {timeout, checkout}}, h3_get_on_new_pool(test_h3_pool_mismatch, Port, Opts)
+    ).
 
 pool_h3_falls_back_to_tcp(Config) ->
     {ok, Server} = nhttp:start_link(pool_h2_only_server, #{

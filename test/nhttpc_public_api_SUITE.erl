@@ -603,16 +603,21 @@ responder_loop(LSock) ->
 %%%-----------------------------------------------------------------------------
 
 h3_oneshot_without_tls_option_fails(Config) ->
-    ?assertMatch({error, _}, h3_get(<<"127.0.0.1">>, Config, #{})).
+    ?assertEqual({error, {connect_error, closed}}, h3_get(<<"127.0.0.1">>, Config, #{})).
 
 h3_oneshot_with_test_ca_succeeds(Config) ->
     ?assertMatch({ok, #{status := 200}}, h3_get(<<"127.0.0.1">>, Config, test_ca(Config))).
 
 h3_oneshot_hostname_mismatch_fails(Config) ->
-    ?assertMatch({error, _}, h3_get(<<"127.0.0.2">>, Config, test_ca(Config))).
+    ?assertEqual(
+        {error, {connect_error, closed}}, h3_get(<<"127.0.0.2">>, Config, test_ca(Config))
+    ).
 
 h3_open_without_tls_option_fails(Config) ->
-    ?assertMatch({error, _}, h3_open(<<"127.0.0.1">>, Config, #{})).
+    ?assertEqual(
+        {error, {connect_error, {connection_died, {shutdown, closed}}}},
+        h3_open(<<"127.0.0.1">>, Config, #{})
+    ).
 
 h3_open_with_test_ca_succeeds(Config) ->
     {ok, Conn} = h3_open(<<"127.0.0.1">>, Config, test_ca(Config)),
@@ -620,7 +625,10 @@ h3_open_with_test_ca_succeeds(Config) ->
     ok = nhttpc:close(Conn).
 
 h3_open_hostname_mismatch_fails(Config) ->
-    ?assertMatch({error, _}, h3_open(<<"127.0.0.2">>, Config, test_ca(Config))).
+    ?assertEqual(
+        {error, {connect_error, {connection_died, {shutdown, closed}}}},
+        h3_open(<<"127.0.0.2">>, Config, test_ca(Config))
+    ).
 
 h3_tls_keys_quic_cannot_honor_are_refused(Config) ->
     Refused = [
