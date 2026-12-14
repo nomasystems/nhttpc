@@ -219,6 +219,7 @@ touching the manager.
     resolve/1,
     start_link/3,
     stream/4,
+    stream_released/2,
     target/1,
     update_max_streams/3,
     wait_ready/2
@@ -270,7 +271,7 @@ touching the manager.
     atomics :: atomics:atomics_ref(),
     telemetry :: nhttpc_telemetry:otel_config(),
     selection :: nhttpc:stream_selection(),
-    conn_mod :: nhttpc_conn | nhttpc_h3_conn
+    conn_mod :: nhttpc_conn | nhttpc_h3_conn | mixed
 }).
 
 -record(waiter, {
@@ -329,7 +330,10 @@ touching the manager.
 
     telemetry_config :: nhttpc_telemetry:otel_config(),
     occupancy_reported_at = undefined :: integer() | undefined,
-    occupancy_reported_waiters = 0 :: non_neg_integer()
+    occupancy_reported_waiters = 0 :: non_neg_integer(),
+
+    conn_mod :: nhttpc_conn | nhttpc_h3_conn,
+    tcp_fallback :: map() | undefined
 }).
 
 -doc """
@@ -408,6 +412,16 @@ that it serves them.
 -spec connection_served(pid(), pid()) -> ok.
 connection_served(MgrPid, ConnPid) ->
     gen_server:cast(MgrPid, {connection_served, ConnPid}).
+
+-doc """
+Report that a connection gave a stream slot back after the checkin of its
+request, as an HTTP/3 request body that ends after its response does. That
+checkin found the slot taken, so a queued waiter or a drain can go on only
+when the manager hears of the slot.
+""".
+-spec stream_released(pid(), pid()) -> ok.
+stream_released(MgrPid, ConnPid) ->
+    gen_server:cast(MgrPid, {stream_released, ConnPid}).
 
 -doc """
 Stop accepting new checkouts and wait for in-flight requests to complete,
@@ -645,6 +659,8 @@ handle_cast({connection_served, ConnPid}, State) ->
     {noreply, handle_connection_served(ConnPid, State)};
 handle_cast({update_max_streams, ConnPid, _MaxStreams}, State) ->
     {noreply, handle_update_max_streams(ConnPid, State)};
+handle_cast({stream_released, ConnPid}, State) ->
+    {noreply, handle_stream_released(ConnPid, State)};
 handle_cast({connection_draining, ConnPid}, State) ->
     {noreply, handle_connection_draining(ConnPid, State)};
 handle_cast(_Request, State) ->
@@ -769,7 +785,7 @@ init({Ref, Tab, Opts}) ->
         atomics = ConnAtomics,
         telemetry = TelemetryConfig,
         selection = Selection,
-        conn_mod = nhttpc_pool_conn_sup:conn_module(Opts)
+        conn_mod = dispatch_module(Opts)
     }),
 
     ok = nhttpc_registry:put_multiplexed_conns(Tab, {}),
@@ -786,6 +802,8 @@ init({Ref, Tab, Opts}) ->
         stream_selection = Selection,
         conn_target = ConnTarget,
         conn_opts = ConnOptsWithEts,
+        conn_mod = nhttpc_pool_conn_sup:conn_module(Opts),
+        tcp_fallback = tcp_fallback(Opts, ConnOptsWithEts),
         connections = #{},
         pending_conns = #{},
         idle_h1_conns = #{},
@@ -1290,6 +1308,25 @@ fold_multiplexed_candidates(#state{connections = Conns}, Skip, Pick) ->
     end.
 
 -doc """
+Open every later connection of the pool over TCP after a connection
+fails before it is ready, when the pool also holds a TCP version
+(RFC 9114 Section 3.1). Only HTTP/3 connections start before this
+runs, so the failed connection was a QUIC connect or HTTP/3 setup. The
+choice holds for the life of the pool: a pool does not pay the QUIC
+connect timeout again on each growth.
+""".
+-spec fall_back_to_tcp(term(), #state{}) -> #state{}.
+fall_back_to_tcp(_Reason, #state{tcp_fallback = undefined} = State) ->
+    State;
+fall_back_to_tcp(Reason, #state{tcp_fallback = TcpOpts} = State) ->
+    case exit_kind(Reason) of
+        failure ->
+            State#state{conn_mod = nhttpc_conn, conn_opts = TcpOpts, tcp_fallback = undefined};
+        clean ->
+            State
+    end.
+
+-doc """
 Drop a connection that died before it reported a protocol. The monitor
 already fired, so only the two indexes have to forget it. A pool below
 its target schedules another attempt, with the backoff a failed connect
@@ -1302,7 +1339,8 @@ forget_pending(ConnPid, Reason, #state{pending_conns = Pending} = State) ->
             State;
         {{MonRef, _Slots}, Rest} ->
             erlang:demonitor(MonRef, [flush]),
-            NewState = record_exit(Reason, State#state{
+            State1 = fall_back_to_tcp(Reason, State),
+            NewState = record_exit(Reason, State1#state{
                 pending_conns = Rest,
                 monitor_to_pid = maps:remove(MonRef, State#state.monitor_to_pid)
             }),
@@ -1489,6 +1527,18 @@ handle_update_max_streams(ConnPid, #state{connections = Conns} = State) ->
     case maps:is_key(ConnPid, Conns) of
         false -> State;
         true -> maybe_serve_waiters(State)
+    end.
+
+-doc """
+Serve the waiters and finish a drain after a connection freed a slot
+outside a checkin. This emits no checkin event: the request of the slot
+checked in already.
+""".
+-spec handle_stream_released(pid(), #state{}) -> #state{}.
+handle_stream_released(ConnPid, #state{connections = Conns} = State) ->
+    case maps:is_key(ConnPid, Conns) of
+        false -> State;
+        true -> maybe_complete_drain(maybe_serve_waiters(State))
     end.
 
 -doc """
@@ -1683,8 +1733,8 @@ serving_count(#state{connections = Conns, pending_conns = Pending}) ->
 
 -spec start_connection(#state{}, nhttpc_conn:conn_opts()) ->
     {ok, pid()} | {error, nhttpc_error:any_reason()}.
-start_connection(#state{conn_sup = ConnSup}, ConnOpts) ->
-    nhttpc_pool_conn_sup:start_connection(ConnSup, ConnOpts).
+start_connection(#state{conn_sup = ConnSup, conn_mod = ConnMod}, ConnOpts) ->
+    nhttpc_pool_conn_sup:start_connection(ConnSup, ConnMod, ConnOpts).
 
 -spec start_connections(integer(), #state{}) -> #state{}.
 start_connections(Count, State) when Count =< 0 ->
@@ -1995,17 +2045,62 @@ checkout_from_tab(Tab, Timeout, Exclude, BodySize) ->
 
 -doc """
 Connection module that owns this connection pid.
-The reservation owner answers it for nothing when it is a `#pool_env{}`,
-because the pool runs one connection module for its whole life. A
-manager pid owns the reservation only when the caller named the manager
-instead of the pool reference, and that path is already a `gen_server`
-call, so reading the connection's `$initial_call` costs nothing that
-path did not already spend.
+The reservation owner answers it for nothing when it is a `#pool_env{}`
+of a pool with one connection module for its whole life. A pool whose
+`versions` hold `http3` and a TCP version can hold connections of both
+modules after a QUIC connect fails, so it reads the protocol in the ETS
+row of the connection. A row that is gone belongs to a dead connection,
+which answers no module. A manager pid owns the reservation only when
+the caller named the manager instead of the pool reference. That path is
+already a `gen_server` call, so it reads the `$initial_call` of the
+connection.
 """.
 -spec conn_module(#pool_env{} | pid(), pid()) -> nhttpc_conn | nhttpc_h3_conn.
+conn_module(#pool_env{conn_mod = mixed, conn_ets = ConnEts}, ConnPid) ->
+    protocol_module(ets:lookup_element(ConnEts, ConnPid, 2, undefined));
 conn_module(#pool_env{conn_mod = ConnMod}, _ConnPid) ->
     ConnMod;
 conn_module(_MgrPid, ConnPid) ->
+    initial_conn_module(ConnPid).
+
+-doc """
+How a pool with these options dispatches a request: on one module, or
+`mixed` when `versions` hold `http3` and a TCP version.
+""".
+-spec dispatch_module(nhttpc:pool_opts()) -> nhttpc_conn | nhttpc_h3_conn | mixed.
+dispatch_module(Opts) ->
+    Versions = nhttpc_opts:versions(Opts),
+    case {lists:member(http3, Versions), Versions -- [http3]} of
+        {true, []} -> nhttpc_h3_conn;
+        {true, [_ | _]} -> mixed;
+        {false, _} -> nhttpc_conn
+    end.
+
+-doc """
+The connection options of the TCP connections that replace HTTP/3 after
+a QUIC connect fails: TLS, as the `https` origin of the pool requires,
+with the versions other than `http3`. `undefined` for a pool that has no
+TCP version or no HTTP/3.
+""".
+-spec tcp_fallback(nhttpc:pool_opts(), map()) -> map() | undefined.
+tcp_fallback(Opts, ConnOpts) ->
+    case dispatch_module(Opts) of
+        mixed ->
+            ConnOpts#{transport => ssl, protocols => nhttpc_opts:versions(Opts) -- [http3]};
+        nhttpc_h3_conn ->
+            undefined;
+        nhttpc_conn ->
+            undefined
+    end.
+
+-spec protocol_module(h1 | h2 | h3 | undefined) -> nhttpc_conn | nhttpc_h3_conn.
+protocol_module(h3) -> nhttpc_h3_conn;
+protocol_module(h2) -> nhttpc_conn;
+protocol_module(h1) -> nhttpc_conn;
+protocol_module(undefined) -> nhttpc_conn.
+
+-spec initial_conn_module(pid()) -> nhttpc_conn | nhttpc_h3_conn.
+initial_conn_module(ConnPid) ->
     case erlang:process_info(ConnPid, dictionary) of
         {dictionary, Dict} ->
             conn_module_of(proplists:get_value('$initial_call', Dict));

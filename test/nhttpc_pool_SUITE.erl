@@ -66,6 +66,7 @@
 -define(CAP_BURST_SIZE, 40).
 -define(SWEEP_WAITER_TIMEOUT, 5000).
 -define(SWEEP_WAITER_LIMIT, 1000).
+-define(RELEASED_WAITER_TIMEOUT, 80).
 
 %% Selection policy tests. The sweep window runs five intervals rather
 %% than three, so the first rotation past ?PACK_SWEEP_AGE always lands
@@ -242,6 +243,7 @@
 %% Stream slot reservation tests (plan 06)
 -export([
     pool_negative_stream_count_is_reported/1,
+    pool_stream_released_serves_waiter/1,
     pool_reservation_reaches_no_ets/1,
     pool_stream_count_survives_connection_rotation/1
 ]).
@@ -269,6 +271,10 @@
     pool_h2_cold_start_grows_on_slots/1,
     pool_h2_spread_also_honors_credit/1,
     pool_credit_starved_event_is_rate_limited/1,
+    pool_h3_without_tls_option_fails/1,
+    pool_h3_with_test_ca_succeeds/1,
+    pool_h3_hostname_mismatch_fails/1,
+    pool_h3_falls_back_to_tcp/1,
     pool_h3_and_h1_unaffected/1
 ]).
 
@@ -418,6 +424,7 @@ groups() ->
             pool_h1_unaffected_by_policy,
             pool_stream_count_survives_connection_rotation,
             pool_negative_stream_count_is_reported,
+            pool_stream_released_serves_waiter,
             pool_reservation_reaches_no_ets,
             pool_h2_shrink_blocks_new_checkouts,
             pool_h2_redispatch_on_over_grant,
@@ -449,7 +456,11 @@ groups() ->
             pool_h3_header_limits_enforced,
             pool_h3_error_cancels_the_stream,
             pool_h3_never_calls_the_h1_module,
-            pool_h3_and_h1_unaffected
+            pool_h3_and_h1_unaffected,
+            pool_h3_without_tls_option_fails,
+            pool_h3_with_test_ca_succeeds,
+            pool_h3_hostname_mismatch_fails,
+            pool_h3_falls_back_to_tcp
         ]},
         {pool_sup_faults, [sequence], [
             pool_sup_start_link_invalid_opts,
@@ -2221,6 +2232,38 @@ pool_h2_waiter_served_by_sweep(Config) ->
             ?assertMatch({ok, ConnPid}, WaiterResult),
             ?assert(ElapsedMs < ?SWEEP_WAITER_LIMIT)
     after ?SWEEP_WAITER_TIMEOUT + 5000 -> ct:fail("queued waiter never reported")
+    end,
+
+    stop_h2_pool(PoolSup),
+    ok.
+
+%% A connection that frees a slot after the checkin of its request, as an
+%% HTTP/3 body that ends after its response, tells the manager. The
+%% manager serves the queued waiter at once, before its checkout deadline,
+%% which falls before the next sweep.
+pool_stream_released_serves_waiter(Config) ->
+    Port = proplists:get_value(server_port, Config),
+    PoolRef = test_h2_pool_stream_released,
+    {PoolSup, MgrPid} = start_h2_pool(PoolRef, Port, #{size => 1, max_overflow => 0}),
+    [ConnPid] = mgr_conn_pids(MgrPid),
+    Atomics = pool_atomics(PoolRef),
+    Slots = conn_slots(pool_conn_ets(PoolRef), ConnPid),
+    ok = nhttpc_stream_slots:set_cap(Slots, 1),
+    ok = nhttpc_stream_slots:reserve(Slots),
+
+    Parent = self(),
+    Waiter = spawn_link(fun() ->
+        Parent ! {waiter, nhttpc_pool:checkout(MgrPid, ?RELEASED_WAITER_TIMEOUT)}
+    end),
+    ?assert(is_pid(Waiter)),
+    ok = wait_for_notify_flag(Atomics, 3000),
+
+    ok = nhttpc_stream_slots:release(Slots),
+    ok = nhttpc_pool:stream_released(MgrPid, ConnPid),
+
+    receive
+        {waiter, WaiterResult} -> ?assertEqual({ok, ConnPid}, WaiterResult)
+    after ?RELEASED_WAITER_TIMEOUT + 5000 -> ct:fail("queued waiter never reported")
     end,
 
     stop_h2_pool(PoolSup),
@@ -4346,6 +4389,73 @@ h3_trace_collector(Acc) ->
     end.
 
 -spec start_h3_pool(term(), inet:port_number(), map()) -> {ok, pid()}.
+pool_h3_without_tls_option_fails(Config) ->
+    Port = proplists:get_value(server_port, Config),
+    Opts = maps:remove(tls, h3_pool_opts(Port, failing_pool_timeouts())),
+    ?assertEqual({error, {timeout, checkout}}, h3_get_on_new_pool(test_h3_pool_no_tls, Port, Opts)).
+
+pool_h3_with_test_ca_succeeds(Config) ->
+    Port = proplists:get_value(server_port, Config),
+    Opts = h3_pool_opts(Port, #{tls => #{cacertfile => test_ca_file()}}),
+    ?assertMatch({ok, #{status := 200}}, h3_get_on_new_pool(test_h3_pool_ca, Port, Opts)).
+
+pool_h3_hostname_mismatch_fails(Config) ->
+    Port = proplists:get_value(server_port, Config),
+    Extra = (failing_pool_timeouts())#{
+        host => <<"127.0.0.2">>, tls => #{cacertfile => test_ca_file()}
+    },
+    Opts = h3_pool_opts(Port, Extra),
+    ?assertEqual(
+        {error, {timeout, checkout}}, h3_get_on_new_pool(test_h3_pool_mismatch, Port, Opts)
+    ).
+
+pool_h3_falls_back_to_tcp(Config) ->
+    {ok, Server} = nhttp:start_link(pool_h2_only_server, #{
+        port => 0,
+        handler => nhttp_test_handler,
+        protocols => [http2, http1_1],
+        tls => #{
+            certfile => proplists:get_value(certfile, Config),
+            keyfile => proplists:get_value(keyfile, Config)
+        }
+    }),
+    unlink(Server),
+    {ok, Port} = nhttp:get_port(Server),
+    PoolRef = test_h3_pool_fallback,
+    {ok, PoolSup} = nhttpc_pool_sup:start_link(PoolRef, #{
+        host => <<"127.0.0.1">>,
+        port => Port,
+        versions => [http3, http2],
+        tls => #{cacertfile => test_ca_file()},
+        size => 2,
+        max_overflow => 0,
+        timeouts => #{connect => 1000, checkout => 5000}
+    }),
+    unlink(PoolSup),
+    Get = fun() ->
+        nhttpc:get(url(Port, <<"/echo">>), #{via => {pool, PoolRef}, versions => [http3, http2]})
+    end,
+    ?assertMatch({ok, #{status := 200}}, Get()),
+    ?assertMatch({ok, #{status := 200}}, Get()),
+    ConnEts = element(4, persistent_term:get({nhttpc_pool, PoolRef})),
+    Protocols = [P || {_Pid, P, _State, _Slots} <- ets:tab2list(ConnEts)],
+    ?assertEqual([h2], lists:usort(Protocols)),
+    ok = nhttpc_pool_sup:stop(PoolRef),
+    nhttpc_test_server:stop(Server).
+
+h3_get_on_new_pool(PoolRef, Port, Opts) ->
+    {ok, PoolSup} = nhttpc_pool_sup:start_link(PoolRef, Opts),
+    unlink(PoolSup),
+    Result = h3_get(PoolRef, Port, <<"/hello">>, #{}),
+    ok = nhttpc_pool_sup:stop(PoolRef),
+    Result.
+
+failing_pool_timeouts() ->
+    #{timeouts => #{connect => 1000, checkout => 2000}, reconnect_backoff_max => 200}.
+
+test_ca_file() ->
+    filename:join([code:lib_dir(nhttpc), "test", "conf", "ca.pem"]).
+
 start_h3_pool(PoolRef, Port, Extra) ->
     {ok, PoolSup} = nhttpc_pool_sup:start_link(PoolRef, h3_pool_opts(Port, Extra)),
     unlink(PoolSup),

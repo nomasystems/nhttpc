@@ -52,6 +52,7 @@ rule.
 %% EXPORTS - ACCESSORS
 %%%-----------------------------------------------------------------------------
 -export([
+    alpn/1,
     max_streams_per_connection/1,
     pool_transport/1,
     request_transport/2,
@@ -86,6 +87,7 @@ normalize(Opts) when is_map(Opts) ->
     try
         ok = validate_keys(Opts, request_keys()),
         ok = validate_cookie_jar(Opts),
+        ok = validate_http3_tls(Opts),
         {ok, Opts}
     catch
         throw:{invalid_opts, _} = Reason ->
@@ -106,6 +108,7 @@ normalize_pool(Opts) when is_map(Opts) ->
         ok = validate_stream_selection(Opts),
         ok = validate_max_streams_per_connection(Opts),
         ok = validate_send_queue_bounds(Opts),
+        ok = validate_http3_tls(Opts),
         {ok, Opts}
     catch
         throw:{invalid_opts, _} = Reason ->
@@ -241,6 +244,21 @@ versions(Opts) ->
 versions(Opts, Default) ->
     maps:get(versions, Opts, Default).
 
+-doc """
+The ALPN tokens of the TCP versions in `Versions`, in their order:
+`h2` for HTTP/2 and `http/1.1` for HTTP/1.1.
+""".
+-spec alpn([nhttp_lib:version()]) -> [binary()].
+alpn(Versions) ->
+    lists:filtermap(
+        fun
+            (http2) -> {true, <<"h2">>};
+            (http1_1) -> {true, <<"http/1.1">>};
+            (_) -> false
+        end,
+        Versions
+    ).
+
 %%%-----------------------------------------------------------------------------
 %% INTERNAL — VALIDATION
 %%%-----------------------------------------------------------------------------
@@ -250,6 +268,38 @@ validate_cookie_jar(#{cookie_jar := Jar}) when is_reference(Jar) ->
 validate_cookie_jar(#{cookie_jar := Other}) ->
     throw({invalid_opts, {bad_cookie_jar, Other}});
 validate_cookie_jar(_Opts) ->
+    ok.
+
+-doc """
+Refuse the `tls` keys that a QUIC connect cannot honor when `versions`
+holds `http3`. The nquic client presents no client certificate, and it
+takes the server name and the host name check from the connect host.
+`versions` and `alpn_advertised_protocols` pass, because QUIC fixes
+TLS 1.3 and the `h3` token, and a TCP connect still uses them.
+""".
+-spec validate_http3_tls(map()) -> ok.
+validate_http3_tls(#{versions := Versions, tls := Tls}) when is_map(Tls) ->
+    case lists:member(http3, Versions) of
+        true -> lists:foreach(fun(Key) -> refuse_http3_tls_key(Key, Tls) end, maps:keys(Tls));
+        false -> ok
+    end;
+validate_http3_tls(_Opts) ->
+    ok.
+
+-spec refuse_http3_tls_key(atom(), map()) -> ok.
+refuse_http3_tls_key(extra, #{extra := []}) ->
+    ok;
+refuse_http3_tls_key(Key, _Tls) when
+    Key =:= certfile;
+    Key =:= keyfile;
+    Key =:= certs_keys;
+    Key =:= server_name_indication;
+    Key =:= wildcard_hostname;
+    Key =:= supported_groups;
+    Key =:= extra
+->
+    throw({invalid_opts, {http3_tls_option, Key}});
+refuse_http3_tls_key(_Key, _Tls) ->
     ok.
 
 -spec validate_keys(map(), [atom()]) -> ok.

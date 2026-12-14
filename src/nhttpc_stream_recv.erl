@@ -122,12 +122,16 @@ do_stream_request(Req, UrlInfo, StreamOpts) ->
     ConnectOpts = nhttpc_request:build_connect_opts(Transport, StreamOpts),
     case nhttp_sock:connect(Host, Port, ConnectOpts, ConnectTimeout) of
         {ok, Socket} ->
-            Protocol = nhttpc_request:detect_protocol(Socket, nhttpc_opts:versions(StreamOpts)),
             ReqWithHost = nhttpc_request:add_host_header(Req, Host, Port, Transport),
             ReqWithEncoding = nhttpc_request:maybe_add_accept_encoding(ReqWithHost, #{}),
-            Result = do_stream_on_connection(
-                Socket, Protocol, ReqWithEncoding, StreamOpts, Timeout
-            ),
+            Result =
+                maybe
+                    {ok, Protocol} ?=
+                        nhttpc_request:detect_protocol(Socket, nhttpc_opts:versions(StreamOpts)),
+                    do_stream_on_connection(
+                        Socket, Protocol, ReqWithEncoding, StreamOpts, Timeout
+                    )
+                end,
             nhttp_sock:close(Socket),
             Result;
         {error, _} = Error ->

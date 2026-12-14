@@ -93,7 +93,7 @@ timeout.
 -export([
     cancel/2,
     cancel_stream/2,
-    info/1,
+    info/2,
     open_stream/4,
     ping/2,
     retire_alias/1,
@@ -311,11 +311,15 @@ cancel_stream(ConnPid, Ref) ->
             ok
     end.
 
--spec info(pid()) ->
+-doc """
+Wait until the connection is ready, at most `Timeout` milliseconds, then
+return its protocol and the address of its peer.
+""".
+-spec info(pid(), timeout()) ->
     {ok, #{version := nhttp_lib:version(), peer := nhttp_lib:peer()}}
     | {error, nhttpc_error:any_reason()}.
-info(ConnPid) ->
-    case wait_ready(ConnPid, 5000) of
+info(ConnPid, Timeout) ->
+    case wait_ready(ConnPid, Timeout) of
         ok -> call(ConnPid, info, 5000);
         {error, _} = Error -> Error
     end.
@@ -642,6 +646,22 @@ complete_connection(#conn_data{protocol = http1_1, socket = Socket} = Data) ->
             exit({error, Reason})
     end.
 
+-doc """
+Go on with a connected socket in the protocol that it negotiated. A
+protocol outside `protocols` fails the connect like a socket error.
+""".
+-spec connected(nhttp_sock:t(), #conn_data{}) -> no_return().
+connected(Socket, #conn_data{protocols = Protocols} = Data) ->
+    case nhttpc_request:detect_protocol(Socket, Protocols) of
+        {ok, Protocol} ->
+            complete_connection(Data#conn_data{socket = Socket, protocol = Protocol});
+        {error, Reason} ->
+            ok = nhttp_sock:close(Socket),
+            emit_connect_error(Data, Reason),
+            notify_pool_error(Data, Reason),
+            exit({shutdown, Reason})
+    end.
+
 -spec connecting_loop(#conn_data{}) -> no_return().
 connecting_loop(
     #conn_data{
@@ -652,10 +672,7 @@ connecting_loop(
 ) ->
     receive
         {connect_result, {ok, Socket}} ->
-            Data1 = clear_connector_mref(Data),
-            Protocol = nhttpc_request:detect_protocol(Socket, Data1#conn_data.protocols),
-            Data2 = Data1#conn_data{socket = Socket, protocol = Protocol},
-            complete_connection(Data2);
+            connected(Socket, clear_connector_mref(Data));
         {connect_result, {error, Reason}} ->
             Data1 = clear_connector_mref(Data),
             emit_connect_error(Data1, Reason),
@@ -3031,7 +3048,7 @@ apply_tls_defaults(ssl, Opts) ->
 build_connect_opts(Opts) ->
     Transport = maps:get(transport, Opts, tcp),
     Protocols = maps:get(protocols, Opts, [http2, http1_1]),
-    AlpnProtocols = protocols_to_alpn(Protocols),
+    AlpnProtocols = nhttpc_opts:alpn(Protocols),
     BaseOpts = #{
         transport => Transport,
         alpn_advertised_protocols => AlpnProtocols
@@ -3062,17 +3079,6 @@ build_connect_opts(Opts) ->
 normalize_host(Host) when is_binary(Host) -> Host;
 normalize_host(Host) when is_list(Host) -> list_to_binary(Host);
 normalize_host(Host) when is_tuple(Host) -> list_to_binary(inet:ntoa(Host)).
-
--spec protocols_to_alpn([nhttp_lib:version()]) -> [binary()].
-protocols_to_alpn(Protocols) ->
-    lists:filtermap(
-        fun
-            (http2) -> {true, <<"h2">>};
-            (http1_1) -> {true, <<"http/1.1">>};
-            (_) -> false
-        end,
-        Protocols
-    ).
 
 %%%-----------------------------------------------------------------------------
 %% PROXY CONNECTION HELPERS

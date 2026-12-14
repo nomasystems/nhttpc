@@ -47,6 +47,21 @@ header-to-response conversion is needed.
 ]).
 
 %%%-----------------------------------------------------------------------------
+%% EXPORTS - REQUEST BODY
+%%%-----------------------------------------------------------------------------
+-export([
+    next_body_frame/3,
+    offer_capped/4
+]).
+
+%%%-----------------------------------------------------------------------------
+%% EXPORTS - TLS
+%%%-----------------------------------------------------------------------------
+-export([
+    client_tls_opts/1
+]).
+
+%%%-----------------------------------------------------------------------------
 %% EXPORTS - PEER STREAMS
 %%%-----------------------------------------------------------------------------
 -export([
@@ -56,15 +71,30 @@ header-to-response conversion is needed.
 ]).
 
 %%%-----------------------------------------------------------------------------
+%% INCLUDES
+%%%-----------------------------------------------------------------------------
+-include_lib("public_key/include/public_key.hrl").
+
+%%%-----------------------------------------------------------------------------
 %% TYPES
 %%%-----------------------------------------------------------------------------
--export_type([h3_response_acc/0]).
+-export_type([h3_response_acc/0, offer/0]).
 
 -type h3_response_acc() :: #{
     response := nhttp_lib:response() | undefined,
     body_acc := [binary()],
     acc_size := non_neg_integer()
 }.
+
+-type offer() ::
+    {sent, nquic:ctx()}
+    | {partial, iodata(), nquic:ctx()}
+    | {error, nquic_error:any_reason(), nquic:ctx()}.
+
+%%%-----------------------------------------------------------------------------
+%% MACROS
+%%%-----------------------------------------------------------------------------
+-define(MAX_DATA_PAYLOAD, 16384).
 
 %%%-----------------------------------------------------------------------------
 %% REQUEST CONVERSION
@@ -266,6 +296,62 @@ execute_actions_noflush(Ctx, [{close_connection, Code, _Reason} | _Rest]) ->
     {close, Code, Ctx}.
 
 %%%-----------------------------------------------------------------------------
+%% REQUEST BODY
+%%%-----------------------------------------------------------------------------
+-doc """
+Cut the next DATA frame of a request body. The frame carries at most
+16384 octets of payload, and the last frame carries `fin`. `Rest` is the
+part of `Body` that is not cut yet. The frames are sub-binaries of
+`Body`, so the body is not copied.
+""".
+-spec next_body_frame(nhttp_h3:conn(), nhttp_lib:stream_id(), binary()) ->
+    {ok, nhttp_h3:conn(), [nhttp_h3:action()], binary()} | {error, nhttp_h3:h3_error()}.
+next_body_frame(H3Conn, StreamId, Body) ->
+    {Payload, Rest, Fin} =
+        case Body of
+            <<Head:?MAX_DATA_PAYLOAD/binary, Tail/binary>> when byte_size(Tail) > 0 ->
+                {Head, Tail, nofin};
+            _ ->
+                {Body, <<>>, fin}
+        end,
+    case nhttp_h3:send_data(H3Conn, StreamId, Payload, Fin) of
+        {ok, H3Conn1, Actions} -> {ok, H3Conn1, Actions, Rest};
+        {error, _} = Error -> Error
+    end.
+
+-doc """
+Offer one frame of `StreamId` to QUIC without a flush. nquic queues the
+first octets that the connection window, the stream window and its send
+buffer allow, and sends FIN only with the last octet of a `fin` frame. A
+flow control limit is not an error: `{partial, Tail, Ctx}` holds the
+octets that QUIC did not take. Send them after the next
+`{stream_writable, StreamId}` event, before any later frame of the
+stream.
+""".
+-spec offer_capped(nquic:ctx(), nhttp_lib:stream_id(), iodata(), nhttp_h3:fin()) -> offer().
+offer_capped(Ctx, StreamId, Frame, Fin) ->
+    Size = iolist_size(Frame),
+    case nquic_lib:send_capped_noflush(Ctx, StreamId, Frame, Fin) of
+        {ok, Size, Ctx1} -> {sent, Ctx1};
+        {ok, Queued, Ctx1} -> {partial, drop_octets(Queued, Frame), Ctx1};
+        {error, Reason, Ctx1} -> {error, Reason, Ctx1};
+        {error, Reason} -> {error, Reason, Ctx}
+    end.
+
+-spec drop_octets(non_neg_integer(), iodata()) -> iodata().
+drop_octets(0, IoData) ->
+    IoData;
+drop_octets(Count, Bin) when is_binary(Bin) ->
+    binary:part(Bin, Count, byte_size(Bin) - Count);
+drop_octets(Count, [Byte | Tail]) when is_integer(Byte) ->
+    drop_octets(Count - 1, Tail);
+drop_octets(Count, [Head | Tail]) ->
+    case iolist_size(Head) of
+        Size when Size =< Count -> drop_octets(Count - Size, Tail);
+        _ -> [drop_octets(Count, Head) | Tail]
+    end.
+
+%%%-----------------------------------------------------------------------------
 %% PEER STREAMS
 %%%-----------------------------------------------------------------------------
 -doc """
@@ -316,3 +402,42 @@ stop_stream_read(Ctx, StreamId, Code) ->
         {ok, Ctx1} -> Ctx1;
         {error, stream_not_found} -> Ctx
     end.
+
+%%%-----------------------------------------------------------------------------
+%% TLS
+%%%-----------------------------------------------------------------------------
+-doc """
+The TLS options of a QUIC connect, from the `tls` option of the caller
+or from connection options that carry its keys at the top level. The
+defaults are those of HTTP/1.1 and HTTP/2: `verify_peer`, and the CA
+certificates of the system when the caller gives neither `cacerts` nor
+`cacertfile`. The nquic client reads `cacerts` only, so a `cacertfile`
+is read here. An unreadable file is the `tls_error` of HTTP/1.1 and
+HTTP/2.
+""".
+-spec client_tls_opts(map()) ->
+    {ok, nquic:client_tls_opts()} | {error, {tls_error, nhttpc:tls_reason()}}.
+client_tls_opts(Opts) ->
+    Verify = maps:get(verify, Opts, verify_peer),
+    case ca_certs(Verify, Opts) of
+        {ok, CaCerts} ->
+            {ok, #{alpn => [<<"h3">>], verify => Verify, cacerts => CaCerts}};
+        {error, _} = Error ->
+            Error
+    end.
+
+-spec ca_certs(verify_none | verify_peer, map()) ->
+    {ok, [public_key:der_encoded()]} | {error, {tls_error, nhttpc:tls_reason()}}.
+ca_certs(verify_none, _Opts) ->
+    {ok, []};
+ca_certs(verify_peer, #{cacerts := CaCerts}) ->
+    {ok, CaCerts};
+ca_certs(verify_peer, #{cacertfile := File}) ->
+    case file:read_file(File) of
+        {ok, Pem} ->
+            {ok, [Der || {'Certificate', Der, not_encrypted} <- public_key:pem_decode(Pem)]};
+        {error, Posix} ->
+            nhttpc_error:tls_error({options, {cacertfile, File, {error, Posix}}})
+    end;
+ca_certs(verify_peer, _Opts) ->
+    {ok, [Der || #cert{der = Der} <- public_key:cacerts_get()]}.

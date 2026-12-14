@@ -272,6 +272,27 @@ URL scheme + presence of `tls` + chosen `versions`:
 `nquic` is in `nhttpc.app.src`'s `applications` list, so H3 is
 available from a release boot.
 
+TLS on HTTP/3 has the defaults of HTTP/1.1 and HTTP/2: `verify_peer`
+against the system CAs. `cacerts`, `cacertfile` and `verify` apply. The
+QUIC connect does not use `versions` and `alpn_advertised_protocols`,
+because QUIC uses TLS 1.3 and the `h3` token. The QUIC client presents
+no client certificate and takes the server name from the host. So when
+`versions` holds `http3`, the keys `certfile`, `keyfile`, `certs_keys`,
+`server_name_indication`, `wildcard_hostname`, `supported_groups` and a
+non-empty `extra` give `{invalid_opts, {http3_tls_option, Key}}`.
+
+When `versions` holds `http3` and a TCP version, a failed QUIC connect
+falls back to TLS over TCP with the other versions (RFC 9114
+Section 3.1). The fallback first costs the QUIC connect timeout,
+`timeouts.connect`.
+
+- `oneshot`: the TCP exchange gets the request time that the QUIC
+  connect left. A failure after the QUIC connect does not fall back,
+  because the request can have reached the server.
+- `open/2`: the connection is HTTP/2 or HTTP/1.1.
+- A pool: when one connection fails before it is ready, every later
+  connection of the pool uses TCP, for the life of the pool.
+
 ## WebSocket
 
 WebSocket folds into the unified async protocol:
@@ -648,9 +669,9 @@ checkout]` and `[nhttpc, pool, checkin]` events.
   `Connection: close` mid-pool cause one extra reconnect on the next
   checkout. Servers that send `GOAWAY` (H2) trigger graceful drain,
   and the pool opens the replacement connection when the drain starts.
-- HTTP/3 is over connected UDP. Networks that drop UDP between
-  reconnects (corporate proxies, some load balancers) require an H2
-  fallback in `versions => [http3, http2, http1_1]`.
+- HTTP/3 is over connected UDP. On networks that drop UDP (corporate
+  proxies, some load balancers), put a TCP version next to `http3`,
+  for example `versions => [http3, http2, http1_1]`. See HTTP/3.
 
 ## Supervision
 
@@ -752,6 +773,7 @@ init([]) ->
     progress_fun/0,
     protocol_detail/0,
     proxy_opts/0,
+    quic_send_reason/0,
     redirect_policy/0,
     redirect_reason/0,
     request/0,
@@ -1026,8 +1048,19 @@ HTTP/1.1 checkout is exclusive and ignores this option.
     cancelled
     | rst_stream
     | {flow_control, term()}
-    | {protocol, {h2, nhttp_lib:error_code()} | refused_stream | graceful | nhttp_lib:error()}
+    | {protocol,
+        {h2, nhttp_lib:error_code()}
+        | refused_stream
+        | graceful
+        | nhttp_lib:error()
+        | quic_send_reason()}
     | exceeded_max_response_size.
+
+-doc """
+Why QUIC does not take a send on a request stream of HTTP/3, other than a
+flow control limit.
+""".
+-type quic_send_reason() :: stream_state_error | stream_limit_error | invalid_stream_id.
 
 -type body_reason() ::
     {iterator, term()}
@@ -1043,6 +1076,11 @@ HTTP/1.1 checkout is exclusive and ignores this option.
 -type sse_reason() :: {event_too_large, pos_integer()}.
 
 -type file_reason() :: file:posix() | badarg | terminated | system_limit.
+
+%%%-----------------------------------------------------------------------------
+%% MACROS
+%%%-----------------------------------------------------------------------------
+-define(READY_GRACE_MS, 1000).
 
 %%%-----------------------------------------------------------------------------
 %% POOL MANAGEMENT
@@ -1652,28 +1690,64 @@ do_open(#{host := Host, port := Port}, Opts) ->
             undefined -> tcp;
             _ -> ssl
         end,
-    ConnOpts0 = #{
+    ConnOpts = #{
         host => HostBin,
         port => Port,
-        transport => Transport,
         connect_timeout => nhttpc_opts:timeout(connect, Opts),
         protocols => Versions
     },
-    ConnOpts = maybe_add_tls(ConnOpts0, nhttpc_opts:tls(Opts)),
+    case lists:member(http3, Versions) of
+        true ->
+            Tls = nhttpc_opts:tls(Opts),
+            Result = open_connection(nhttpc_h3_conn, maybe_add_tls(ConnOpts, Tls)),
+            open_after_quic(Result, ConnOpts#{protocols => Versions -- [http3]}, Tls);
+        false ->
+            TcpOpts = ConnOpts#{transport => Transport},
+            open_connection(nhttpc_conn, maybe_add_tls(TcpOpts, nhttpc_opts:tls(Opts)))
+    end.
+
+-doc """
+Open a TCP connection when the QUIC connect fails and `versions` hold
+a TCP version (RFC 9114 Section 3.1). An `https` origin needs TLS on
+TCP too, with or without a `tls` option.
+""".
+-spec open_after_quic(
+    {ok, connection()} | {error, nhttpc:error() | term()}, map(), map() | undefined
+) ->
+    {ok, connection()} | {error, nhttpc:error() | term()}.
+open_after_quic({ok, _} = Ok, _TcpOpts, _Tls) ->
+    Ok;
+open_after_quic({error, _} = Error, #{protocols := []}, _Tls) ->
+    Error;
+open_after_quic({error, _}, TcpOpts, Tls) ->
+    open_connection(nhttpc_conn, maybe_add_tls(TcpOpts#{transport => ssl}, Tls)).
+
+-doc """
+Start a connection process of `Module` and wait until it is ready. The
+process is linked only while it starts, so a failure that kills it
+reaches the caller as an error and not as an exit signal.
+""".
+-spec open_connection(nhttpc_conn | nhttpc_h3_conn, map()) ->
+    {ok, connection()} | {error, nhttpc:error() | term()}.
+open_connection(Module, ConnOpts) ->
     OldFlag = process_flag(trap_exit, true),
     Result =
-        case nhttpc_conn:start_link(ConnOpts) of
+        case Module:start_link(ConnOpts) of
             {ok, Pid} ->
-                case nhttpc_conn:info(Pid) of
+                case Module:info(Pid, ready_wait(maps:get(connect_timeout, ConnOpts))) of
                     {ok, #{version := Version, peer := Peer}} ->
                         unlink(Pid),
                         {ok, #{pid => Pid, version => Version, peer => Peer}};
                     {error, Reason} ->
                         unlink(Pid),
                         try
-                            nhttpc_conn:stop(Pid)
+                            Module:stop(Pid)
                         catch
                             _:_ -> ok
+                        end,
+                        receive
+                            {'EXIT', Pid, _} -> ok
+                        after 0 -> ok
                         end,
                         {error, {connect_error, Reason}}
                 end;
@@ -1686,6 +1760,16 @@ do_open(#{host := Host, port := Port}, Opts) ->
         true -> ok
     end,
     Result.
+
+-doc """
+How long `open_connection/2` waits for a started connection to get ready:
+`connect_timeout` and a grace. An HTTP/3 connection is ready or failed at
+its own connect deadline, and the grace lets that outcome reach the caller
+before the wait ends.
+""".
+-spec ready_wait(timeout()) -> timeout().
+ready_wait(infinity) -> infinity;
+ready_wait(ConnectTimeout) -> ConnectTimeout + ?READY_GRACE_MS.
 
 -spec drain_exit_signals() -> ok.
 drain_exit_signals() ->
