@@ -146,6 +146,7 @@
     h3_early_response_keeps_sending/1,
     h3_body_after_response_holds_the_slot/1,
     h3_body_end_after_response_frees_the_slot/1,
+    h3_open_waits_for_late_settings/1,
     h3_body_after_response_meets_deadline/1,
     h3_peer_reset_stops_held_body/1
 ]).
@@ -192,6 +193,7 @@ all() ->
         {group, wire_paths},
         {group, raw_peer},
         {group, above_window},
+        {group, readiness},
         {group, faults}
     ].
 
@@ -268,6 +270,9 @@ groups() ->
             h3_peer_reset_stops_held_body,
             h3_body_after_response_holds_the_slot,
             h3_body_end_after_response_frees_the_slot
+        ]},
+        {readiness, [], [
+            h3_open_waits_for_late_settings
         ]},
         {faults, [], [
             h3_goaway_drains,
@@ -1843,6 +1848,21 @@ h3_body_end_after_response_frees_the_slot(Config) ->
     ok = wait_until(fun() -> held_sends(ConnPid) =:= 0 end),
     ?assertEqual(0, nhttpc_stream_slots:live(Slots)),
     nhttpc_h3_conn:stop(ConnPid),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+%% A peer whose SETTINGS come after five seconds is still inside a connect
+%% budget of eight, so `nhttpc:open/2` waits for it.
+h3_open_waits_for_late_settings(Config) ->
+    {Peer, Port} = start_raw_peer({delay_settings, 5500}, Config),
+    Opts = #{
+        versions => [http3],
+        tls => #{cacertfile => ca_file()},
+        timeouts => #{connect => 8000}
+    },
+    Result = nhttpc:open(#{host => <<"127.0.0.1">>, port => Port}, Opts),
+    ?assertMatch({ok, #{version := http3}}, Result),
+    {ok, Conn} = Result,
+    ok = nhttpc:close(Conn),
     nhttpc_h3_raw_peer:stop(Peer).
 
 start_slotted_conn(Port, RequestTimeout) ->

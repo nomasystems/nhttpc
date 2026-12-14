@@ -93,7 +93,7 @@ timeout.
 -export([
     cancel/2,
     cancel_stream/2,
-    info/1,
+    info/2,
     open_stream/4,
     ping/2,
     retire_alias/1,
@@ -311,11 +311,15 @@ cancel_stream(ConnPid, Ref) ->
             ok
     end.
 
--spec info(pid()) ->
+-doc """
+Wait until the connection is ready, at most `Timeout` milliseconds, then
+return its protocol and the address of its peer.
+""".
+-spec info(pid(), timeout()) ->
     {ok, #{version := nhttp_lib:version(), peer := nhttp_lib:peer()}}
     | {error, nhttpc_error:any_reason()}.
-info(ConnPid) ->
-    case wait_ready(ConnPid, 5000) of
+info(ConnPid, Timeout) ->
+    case wait_ready(ConnPid, Timeout) of
         ok -> call(ConnPid, info, 5000);
         {error, _} = Error -> Error
     end.

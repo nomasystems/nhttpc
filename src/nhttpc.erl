@@ -1078,6 +1078,11 @@ flow control limit.
 -type file_reason() :: file:posix() | badarg | terminated | system_limit.
 
 %%%-----------------------------------------------------------------------------
+%% MACROS
+%%%-----------------------------------------------------------------------------
+-define(READY_GRACE_MS, 1000).
+
+%%%-----------------------------------------------------------------------------
 %% POOL MANAGEMENT
 %%%-----------------------------------------------------------------------------
 -doc "Return a child spec for embedding in supervision trees.".
@@ -1729,7 +1734,7 @@ open_connection(Module, ConnOpts) ->
     Result =
         case Module:start_link(ConnOpts) of
             {ok, Pid} ->
-                case Module:info(Pid) of
+                case Module:info(Pid, ready_wait(maps:get(connect_timeout, ConnOpts))) of
                     {ok, #{version := Version, peer := Peer}} ->
                         unlink(Pid),
                         {ok, #{pid => Pid, version => Version, peer => Peer}};
@@ -1755,6 +1760,16 @@ open_connection(Module, ConnOpts) ->
         true -> ok
     end,
     Result.
+
+-doc """
+How long `open_connection/2` waits for a started connection to get ready:
+`connect_timeout` and a grace. An HTTP/3 connection is ready or failed at
+its own connect deadline, and the grace lets that outcome reach the caller
+before the wait ends.
+""".
+-spec ready_wait(timeout()) -> timeout().
+ready_wait(infinity) -> infinity;
+ready_wait(ConnectTimeout) -> ConnectTimeout + ?READY_GRACE_MS.
 
 -spec drain_exit_signals() -> ok.
 drain_exit_signals() ->

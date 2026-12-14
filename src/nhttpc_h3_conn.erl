@@ -32,7 +32,7 @@ Performance characteristics:
 %%%-----------------------------------------------------------------------------
 -export([
     cancel/2,
-    info/1,
+    info/2,
     ping/2,
     send_async/3,
     send_async/4,
@@ -146,13 +146,13 @@ cancel(ConnPid, Ref) ->
     call(ConnPid, {cancel, Ref}, 5000).
 
 -doc """
-Wait until the connection is ready, then return its protocol and the
-address of its peer.
+Wait until the connection is ready, at most `Timeout` milliseconds, then
+return its protocol and the address of its peer.
 """.
--spec info(pid()) ->
+-spec info(pid(), timeout()) ->
     {ok, #{version := http3, peer := nhttp_lib:peer()}} | {error, nhttpc_error:any_reason()}.
-info(ConnPid) ->
-    case wait_ready(ConnPid, 5000) of
+info(ConnPid, Timeout) ->
+    case wait_ready(ConnPid, Timeout) of
         ok -> call(ConnPid, info, 5000);
         {error, _} = Error -> Error
     end.
@@ -289,6 +289,7 @@ init({Parent, Opts}) ->
 
     proc_lib:init_ack(Parent, {ok, Self}),
 
+    ConnectDeadline = connect_deadline(ConnectTimeout),
     HostStr = binary_to_list(NormalizedHost),
     case connect_quic(HostStr, Port, Opts, quic_idle_timeout(IdleTimeout), ConnectTimeout) of
         {ok, Ctx0} ->
@@ -300,7 +301,7 @@ init({Parent, Opts}) ->
                     {error, _UpgradeReason} ->
                         {Ctx0, undefined}
                 end,
-            complete_h3_connection(Ctx1, OldSocket, Data);
+            complete_h3_connection(Ctx1, OldSocket, ConnectDeadline, Data);
         {error, Reason} ->
             emit_connect_error(Data, Reason),
             notify_pool_error(Data, Reason),
@@ -339,9 +340,10 @@ system_terminate(Reason, _Parent, _Debug, {_State, #h3_data{ctx = Ctx}}) ->
 %%%-----------------------------------------------------------------------------
 %% H3 CONNECTION SETUP
 %%%-----------------------------------------------------------------------------
--spec complete_h3_connection(nquic:ctx(), nquic_socket:t() | undefined, #h3_data{}) ->
-    no_return().
-complete_h3_connection(Ctx, OldSocket, Data) ->
+-spec complete_h3_connection(
+    nquic:ctx(), nquic_socket:t() | undefined, integer() | infinity, #h3_data{}
+) -> no_return().
+complete_h3_connection(Ctx, OldSocket, ConnectDeadline, Data) ->
     case init_h3_connection(Ctx) of
         {ok, H3Conn, Ctx1} ->
             Socket = nquic_lib:ctx_socket(Ctx1),
@@ -352,7 +354,7 @@ complete_h3_connection(Ctx, OldSocket, Data) ->
             },
             Data1b = drain_handshake_socket(OldSocket, Data1),
             Data1c = drain_buffered_streams(Data1b),
-            Data1d = await_peer_settings(Data1c, settings_wait_deadline(Data1c)),
+            Data1d = await_peer_settings(Data1c, settings_wait_deadline(ConnectDeadline)),
             emit_connect_stop(Data1d),
             notify_pool_ready(Data1d),
             Data2 = start_idle_checker(touch_activity(Data1d)),
@@ -492,14 +494,21 @@ drain_handshake_socket_loop(OldSocket, #h3_data{ctx = Ctx} = Data, Remaining) ->
             Data
     end.
 
--spec settings_wait_deadline(#h3_data{}) -> integer().
-settings_wait_deadline(#h3_data{connect_timeout = ConnectTimeout}) ->
-    Budget =
-        case ConnectTimeout of
-            infinity -> ?DEFAULT_SETTINGS_WAIT_MS;
-            T when is_integer(T) -> T
-        end,
-    erlang:monotonic_time(millisecond) + Budget.
+-spec connect_deadline(timeout()) -> integer() | infinity.
+connect_deadline(infinity) -> infinity;
+connect_deadline(ConnectTimeout) -> erlang:monotonic_time(millisecond) + ConnectTimeout.
+
+-doc """
+The end of the wait for the SETTINGS of the peer. The QUIC handshake and
+that wait share `connect_timeout`, so a connection is ready or failed at
+its connect deadline. Without a deadline the wait is
+`DEFAULT_SETTINGS_WAIT_MS`.
+""".
+-spec settings_wait_deadline(integer() | infinity) -> integer().
+settings_wait_deadline(infinity) ->
+    erlang:monotonic_time(millisecond) + ?DEFAULT_SETTINGS_WAIT_MS;
+settings_wait_deadline(ConnectDeadline) ->
+    ConnectDeadline.
 
 -spec start_recv(#h3_data{}) -> #h3_data{}.
 start_recv(#h3_data{socket = Socket, gro_enabled = true} = Data) ->

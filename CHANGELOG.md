@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`certfile`, `keyfile`, `certs_keys`, `server_name_indication`,
   `wildcard_hostname`, `supported_groups`, a non-empty `extra`) give
   `{invalid_opts, {http3_tls_option, Key}}`.
+- `nhttpc:open/2` waits for a connection until `timeouts.connect` ends,
+  not for a fixed five seconds. On HTTP/3 the QUIC handshake and the wait
+  for the SETTINGS of the peer share that time.
 
 ### Security
 
