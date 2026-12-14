@@ -73,7 +73,10 @@
     h3_oneshot_falls_back_to_tcp/1,
     h3_open_falls_back_to_tcp/1,
     oneshot_tcp_connect_counts_against_request/1,
-    h3_oneshot_fallback_keeps_request_deadline/1
+    h3_oneshot_fallback_keeps_request_deadline/1,
+    oneshot_tcp_offers_only_versions/1,
+    h3_oneshot_fallback_offers_only_tcp_versions/1,
+    oneshot_cleartext_http2_uses_prior_knowledge/1
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -137,7 +140,10 @@ groups() ->
             h3_oneshot_falls_back_to_tcp,
             h3_open_falls_back_to_tcp,
             oneshot_tcp_connect_counts_against_request,
-            h3_oneshot_fallback_keeps_request_deadline
+            h3_oneshot_fallback_keeps_request_deadline,
+            oneshot_tcp_offers_only_versions,
+            h3_oneshot_fallback_offers_only_tcp_versions,
+            oneshot_cleartext_http2_uses_prior_knowledge
         ]},
         {slow_kill, [sequence], [
             cancel_unresponsive_worker_kills_after_timeout,
@@ -198,11 +204,33 @@ init_per_group(http3_tls, Config) ->
     }),
     unlink(H2Pid),
     {ok, H2Port} = nhttp:get_port(H2Pid),
+    {ok, H1Pid} = nhttp:start_link(public_api_h1_tls, #{
+        port => 0,
+        handler => nhttp_test_handler,
+        versions => [http1_1],
+        tls => #{
+            certfile => filename:join(Conf, "server.pem"),
+            keyfile => filename:join(Conf, "server.key")
+        }
+    }),
+    unlink(H1Pid),
+    {ok, H1Port} = nhttp:get_port(H1Pid),
+    {ok, H2cPid} = nhttp:start_link(public_api_h2c, #{
+        port => 0,
+        handler => nhttp_test_handler,
+        versions => [http2]
+    }),
+    unlink(H2cPid),
+    {ok, H2cPort} = nhttp:get_port(H2cPid),
     [
         {h3_pid, H3Pid},
         {h3_port, H3Port},
         {h2_pid, H2Pid},
         {h2_port, H2Port},
+        {h1_pid, H1Pid},
+        {h1_port, H1Port},
+        {h2c_pid, H2cPid},
+        {h2c_port, H2cPort},
         {ca_file, filename:join(Conf, "ca.pem")}
         | Config
     ];
@@ -213,6 +241,8 @@ end_per_group(public_api, Config) ->
     nhttpc_test_server:stop(proplists:get_value(server_pid, Config)),
     ok;
 end_per_group(http3_tls, Config) ->
+    nhttpc_test_server:stop(?config(h1_pid, Config)),
+    nhttpc_test_server:stop(?config(h2c_pid, Config)),
     nhttpc_test_server:stop(?config(h2_pid, Config)),
     nhttpc_test_server:stop(?config(h3_pid, Config));
 end_per_group(_Group, _Config) ->
@@ -712,6 +742,31 @@ h3_oneshot_fallback_keeps_request_deadline(Config) ->
     stop_relay(Relay),
     ?assertEqual({error, {timeout, request}}, Result),
     ?assert(Micros div 1000 < 5500).
+
+%% A oneshot request over TLS offers only the versions of `versions` in
+%% ALPN, so an origin that serves HTTP/1.1 only does not get HTTP/1.1.
+oneshot_tcp_offers_only_versions(Config) ->
+    Url = <<"https://127.0.0.1:", (integer_to_binary(?config(h1_port, Config)))/binary, "/echo">>,
+    Opts = (test_ca(Config))#{versions => [http2], timeouts => fallback_timeouts()},
+    ?assertMatch(
+        {error, {tls_error, {tls_alert, {no_application_protocol, _}}}}, nhttpc:get(Url, Opts)
+    ).
+
+%% The TCP fallback of a oneshot request offers only the TCP versions of
+%% `versions`.
+h3_oneshot_fallback_offers_only_tcp_versions(Config) ->
+    Url = <<"https://127.0.0.1:", (integer_to_binary(?config(h1_port, Config)))/binary, "/echo">>,
+    Opts = (test_ca(Config))#{versions => [http3, http2], timeouts => fallback_timeouts()},
+    ?assertMatch(
+        {error, {tls_error, {tls_alert, {no_application_protocol, _}}}}, nhttpc:get(Url, Opts)
+    ).
+
+%% Without TLS there is no ALPN, so `versions` alone picks the protocol: a
+%% oneshot request that allows HTTP/2 only speaks it with prior knowledge.
+oneshot_cleartext_http2_uses_prior_knowledge(Config) ->
+    Url = <<"http://127.0.0.1:", (integer_to_binary(?config(h2c_port, Config)))/binary, "/echo">>,
+    Opts = #{versions => [http2], timeouts => fallback_timeouts()},
+    ?assertMatch({ok, #{status := 200}}, nhttpc:get(Url, Opts)).
 
 %% A TCP relay to TargetPort that holds each connection for DelayMs before
 %% it forwards an octet, so a TLS handshake through it takes that long.

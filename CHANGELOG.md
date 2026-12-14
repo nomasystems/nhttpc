@@ -63,6 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slot on a stream that was still open.
 - A `oneshot` request over TCP counts its connect in `timeouts.request`.
   Before, the exchange got the full request time after the connect.
+- A `oneshot` request or stream over TLS offers in ALPN only the versions
+  in `versions`, and uses no other version. A `tls` option with
+  `alpn_advertised_protocols` still sets the offer. A `oneshot` request to
+  an `http` URL with `versions => [http2]` uses HTTP/2 with prior
+  knowledge, not HTTP/1.1.
 
 ## [1.3.0] - 2026-12-02
 

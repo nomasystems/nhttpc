@@ -52,6 +52,7 @@ rule.
 %% EXPORTS - ACCESSORS
 %%%-----------------------------------------------------------------------------
 -export([
+    alpn/1,
     max_streams_per_connection/1,
     pool_transport/1,
     request_transport/2,
@@ -242,6 +243,21 @@ versions(Opts) ->
 -spec versions(map(), [nhttp_lib:version()]) -> [nhttp_lib:version()].
 versions(Opts, Default) ->
     maps:get(versions, Opts, Default).
+
+-doc """
+The ALPN tokens of the TCP versions in `Versions`, in their order:
+`h2` for HTTP/2 and `http/1.1` for HTTP/1.1.
+""".
+-spec alpn([nhttp_lib:version()]) -> [binary()].
+alpn(Versions) ->
+    lists:filtermap(
+        fun
+            (http2) -> {true, <<"h2">>};
+            (http1_1) -> {true, <<"http/1.1">>};
+            (_) -> false
+        end,
+        Versions
+    ).
 
 %%%-----------------------------------------------------------------------------
 %% INTERNAL — VALIDATION

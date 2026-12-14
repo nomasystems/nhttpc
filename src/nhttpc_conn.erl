@@ -3035,7 +3035,7 @@ apply_tls_defaults(ssl, Opts) ->
 build_connect_opts(Opts) ->
     Transport = maps:get(transport, Opts, tcp),
     Protocols = maps:get(protocols, Opts, [http2, http1_1]),
-    AlpnProtocols = protocols_to_alpn(Protocols),
+    AlpnProtocols = nhttpc_opts:alpn(Protocols),
     BaseOpts = #{
         transport => Transport,
         alpn_advertised_protocols => AlpnProtocols
@@ -3066,17 +3066,6 @@ build_connect_opts(Opts) ->
 normalize_host(Host) when is_binary(Host) -> Host;
 normalize_host(Host) when is_list(Host) -> list_to_binary(Host);
 normalize_host(Host) when is_tuple(Host) -> list_to_binary(inet:ntoa(Host)).
-
--spec protocols_to_alpn([nhttp_lib:version()]) -> [binary()].
-protocols_to_alpn(Protocols) ->
-    lists:filtermap(
-        fun
-            (http2) -> {true, <<"h2">>};
-            (http1_1) -> {true, <<"http/1.1">>};
-            (_) -> false
-        end,
-        Protocols
-    ).
 
 %%%-----------------------------------------------------------------------------
 %% PROXY CONNECTION HELPERS

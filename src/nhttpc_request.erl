@@ -21,7 +21,6 @@ This module handles:
 -export([
     add_host_header/4,
     build_connect_opts/2,
-    detect_protocol/1,
     detect_protocol/2,
 
     get_content_encoding/1,
@@ -636,10 +635,12 @@ apply_tls_defaults(ssl, Opts) ->
 -doc """
 Build connection options including SSL settings from request options.
 Applies secure TLS defaults: verify_peer with system CA certificates.
+ALPN offers the TCP versions of `versions`, unless the `tls` option names
+`alpn_advertised_protocols`.
 """.
 -spec build_connect_opts(tcp | ssl, map()) -> nhttp_sock:connect_opts().
 build_connect_opts(Transport, Opts) ->
-    BaseOpts = #{transport => Transport},
+    BaseOpts = base_connect_opts(Transport, Opts),
     UserOpts =
         case nhttpc_opts:tls(Opts) of
             undefined ->
@@ -649,9 +650,11 @@ build_connect_opts(Transport, Opts) ->
         end,
     apply_tls_defaults(Transport, UserOpts).
 
--spec detect_protocol(nhttp_sock:t()) -> http1_1 | http2.
-detect_protocol(Socket) ->
-    detect_protocol(Socket, [http2, http1_1]).
+-spec base_connect_opts(tcp | ssl, map()) -> nhttp_sock:connect_opts().
+base_connect_opts(tcp, _Opts) ->
+    #{transport => tcp};
+base_connect_opts(ssl, Opts) ->
+    #{transport => ssl, alpn_advertised_protocols => nhttpc_opts:alpn(nhttpc_opts:versions(Opts))}.
 
 -doc """
 The ALPN protocol when `Versions` allows it. With no ALPN: HTTP/1.1,
@@ -1090,7 +1093,7 @@ connect left.
 ) ->
     {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
 exchange_on_socket(Socket, Req, Opts, Timeout, MaxResponseSize, Sink, IsStreamingBody) ->
-    Protocol = detect_protocol(Socket),
+    Protocol = detect_protocol(Socket, nhttpc_opts:versions(Opts)),
     case {Sink, IsStreamingBody} of
         {none, true} ->
             nhttpc_stream_send:do_streaming_upload(Socket, Protocol, Req, Opts, Timeout);
