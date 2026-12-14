@@ -58,8 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fails only its request, with `{stream_error, {protocol, Reason}}`.
 - `nhttpc:open/2` with `http3` in `versions` opens an HTTP/3 connection.
 - HTTP/3: a pooled request whose body outlives its response holds its
-  stream slot until the body ends or the stream is reset. Before, the
-  pool counted a free slot on a stream that was still open.
+  stream slot until the body ends or the stream is reset. The pool then
+  serves its queued checkouts at once. Before, the pool counted a free
+  slot on a stream that was still open.
 
 ## [1.3.0] - 2026-12-02
 

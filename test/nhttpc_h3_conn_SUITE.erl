@@ -146,6 +146,7 @@
     h3_early_response_keeps_sending/1,
     h3_body_after_response_holds_the_slot/1,
     h3_body_end_after_response_frees_the_slot/1,
+    h3_body_end_after_response_tells_the_pool/1,
     h3_open_waits_for_late_settings/1,
     h3_body_after_response_meets_deadline/1,
     h3_peer_reset_stops_held_body/1
@@ -269,7 +270,8 @@ groups() ->
             h3_body_after_response_meets_deadline,
             h3_peer_reset_stops_held_body,
             h3_body_after_response_holds_the_slot,
-            h3_body_end_after_response_frees_the_slot
+            h3_body_end_after_response_frees_the_slot,
+            h3_body_end_after_response_tells_the_pool
         ]},
         {readiness, [], [
             h3_open_waits_for_late_settings
@@ -1850,6 +1852,27 @@ h3_body_end_after_response_frees_the_slot(Config) ->
     nhttpc_h3_conn:stop(ConnPid),
     nhttpc_h3_raw_peer:stop(Peer).
 
+%% A body that ends after its response gives the slot back after the caller
+%% checked in, so the connection tells the pool, which can then serve a
+%% queued checkout at once.
+h3_body_end_after_response_tells_the_pool(Config) ->
+    {Peer, Port} = start_raw_peer(respond_early, Config),
+    TestPid = self(),
+    MockMgr = spawn_link(fun() -> mock_pool_mgr_loop(TestPid) end),
+    {ConnPid, Slots} = start_slotted_conn(Port, 30000, #{pool_mgr => MockMgr}),
+    {ok, Ref} = nhttpc_h3_conn:send_async(ConnPid, echo_req(pattern_body(2097152, 0)), self()),
+    {request, StreamId, nofin} = await_report(Peer, request),
+    ?assertMatch({ok, #{status := 200}}, await_result(ConnPid, Ref)),
+    ?assertEqual({body_end, StreamId, 2097152}, await_report(Peer, body_end)),
+    receive
+        {mock_pool_mgr, {stream_released, ConnPid}} -> ok
+    after 3000 -> ct:fail("the pool did not hear of the freed slot")
+    end,
+    ?assertEqual(0, nhttpc_stream_slots:live(Slots)),
+    nhttpc_h3_conn:stop(ConnPid),
+    MockMgr ! stop,
+    nhttpc_h3_raw_peer:stop(Peer).
+
 %% A peer whose SETTINGS come after five seconds is still inside a connect
 %% budget of eight, so `nhttpc:open/2` waits for it.
 h3_open_waits_for_late_settings(Config) ->
@@ -1866,9 +1889,14 @@ h3_open_waits_for_late_settings(Config) ->
     nhttpc_h3_raw_peer:stop(Peer).
 
 start_slotted_conn(Port, RequestTimeout) ->
+    start_slotted_conn(Port, RequestTimeout, #{}).
+
+start_slotted_conn(Port, RequestTimeout, Extra) ->
     Slots = nhttpc_stream_slots:new(),
     ok = nhttpc_stream_slots:set_cap(Slots, ?H3_SLOT_CAP),
-    Opts = (conn_opts(Port))#{request_timeout => RequestTimeout, stream_slots => Slots},
+    Opts = maps:merge(
+        (conn_opts(Port))#{request_timeout => RequestTimeout, stream_slots => Slots}, Extra
+    ),
     {ok, ConnPid} = nhttpc_h3_conn:start_link(Opts),
     ok = nhttpc_h3_conn:wait_ready(ConnPid, 10000),
     ok = nhttpc_stream_slots:reserve(Slots),

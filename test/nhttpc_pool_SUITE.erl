@@ -66,6 +66,7 @@
 -define(CAP_BURST_SIZE, 40).
 -define(SWEEP_WAITER_TIMEOUT, 5000).
 -define(SWEEP_WAITER_LIMIT, 1000).
+-define(RELEASED_WAITER_TIMEOUT, 80).
 
 %% Selection policy tests. The sweep window runs five intervals rather
 %% than three, so the first rotation past ?PACK_SWEEP_AGE always lands
@@ -242,6 +243,7 @@
 %% Stream slot reservation tests (plan 06)
 -export([
     pool_negative_stream_count_is_reported/1,
+    pool_stream_released_serves_waiter/1,
     pool_reservation_reaches_no_ets/1,
     pool_stream_count_survives_connection_rotation/1
 ]).
@@ -422,6 +424,7 @@ groups() ->
             pool_h1_unaffected_by_policy,
             pool_stream_count_survives_connection_rotation,
             pool_negative_stream_count_is_reported,
+            pool_stream_released_serves_waiter,
             pool_reservation_reaches_no_ets,
             pool_h2_shrink_blocks_new_checkouts,
             pool_h2_redispatch_on_over_grant,
@@ -2229,6 +2232,38 @@ pool_h2_waiter_served_by_sweep(Config) ->
             ?assertMatch({ok, ConnPid}, WaiterResult),
             ?assert(ElapsedMs < ?SWEEP_WAITER_LIMIT)
     after ?SWEEP_WAITER_TIMEOUT + 5000 -> ct:fail("queued waiter never reported")
+    end,
+
+    stop_h2_pool(PoolSup),
+    ok.
+
+%% A connection that frees a slot after the checkin of its request, as an
+%% HTTP/3 body that ends after its response, tells the manager. The
+%% manager serves the queued waiter at once, before its checkout deadline,
+%% which falls before the next sweep.
+pool_stream_released_serves_waiter(Config) ->
+    Port = proplists:get_value(server_port, Config),
+    PoolRef = test_h2_pool_stream_released,
+    {PoolSup, MgrPid} = start_h2_pool(PoolRef, Port, #{size => 1, max_overflow => 0}),
+    [ConnPid] = mgr_conn_pids(MgrPid),
+    Atomics = pool_atomics(PoolRef),
+    Slots = conn_slots(pool_conn_ets(PoolRef), ConnPid),
+    ok = nhttpc_stream_slots:set_cap(Slots, 1),
+    ok = nhttpc_stream_slots:reserve(Slots),
+
+    Parent = self(),
+    Waiter = spawn_link(fun() ->
+        Parent ! {waiter, nhttpc_pool:checkout(MgrPid, ?RELEASED_WAITER_TIMEOUT)}
+    end),
+    ?assert(is_pid(Waiter)),
+    ok = wait_for_notify_flag(Atomics, 3000),
+
+    ok = nhttpc_stream_slots:release(Slots),
+    ok = nhttpc_pool:stream_released(MgrPid, ConnPid),
+
+    receive
+        {waiter, WaiterResult} -> ?assertEqual({ok, ConnPid}, WaiterResult)
+    after ?RELEASED_WAITER_TIMEOUT + 5000 -> ct:fail("queued waiter never reported")
     end,
 
     stop_h2_pool(PoolSup),

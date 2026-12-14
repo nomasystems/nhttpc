@@ -219,6 +219,7 @@ touching the manager.
     resolve/1,
     start_link/3,
     stream/4,
+    stream_released/2,
     target/1,
     update_max_streams/3,
     wait_ready/2
@@ -411,6 +412,16 @@ that it serves them.
 -spec connection_served(pid(), pid()) -> ok.
 connection_served(MgrPid, ConnPid) ->
     gen_server:cast(MgrPid, {connection_served, ConnPid}).
+
+-doc """
+Report that a connection gave a stream slot back after the checkin of its
+request, as an HTTP/3 request body that ends after its response does. That
+checkin found the slot taken, so a queued waiter or a drain can go on only
+when the manager hears of the slot.
+""".
+-spec stream_released(pid(), pid()) -> ok.
+stream_released(MgrPid, ConnPid) ->
+    gen_server:cast(MgrPid, {stream_released, ConnPid}).
 
 -doc """
 Stop accepting new checkouts and wait for in-flight requests to complete,
@@ -648,6 +659,8 @@ handle_cast({connection_served, ConnPid}, State) ->
     {noreply, handle_connection_served(ConnPid, State)};
 handle_cast({update_max_streams, ConnPid, _MaxStreams}, State) ->
     {noreply, handle_update_max_streams(ConnPid, State)};
+handle_cast({stream_released, ConnPid}, State) ->
+    {noreply, handle_stream_released(ConnPid, State)};
 handle_cast({connection_draining, ConnPid}, State) ->
     {noreply, handle_connection_draining(ConnPid, State)};
 handle_cast(_Request, State) ->
@@ -1514,6 +1527,18 @@ handle_update_max_streams(ConnPid, #state{connections = Conns} = State) ->
     case maps:is_key(ConnPid, Conns) of
         false -> State;
         true -> maybe_serve_waiters(State)
+    end.
+
+-doc """
+Serve the waiters and finish a drain after a connection freed a slot
+outside a checkin. This emits no checkin event: the request of the slot
+checked in already.
+""".
+-spec handle_stream_released(pid(), #state{}) -> #state{}.
+handle_stream_released(ConnPid, #state{connections = Conns} = State) ->
+    case maps:is_key(ConnPid, Conns) of
+        false -> State;
+        true -> maybe_complete_drain(maybe_serve_waiters(State))
     end.
 
 -doc """

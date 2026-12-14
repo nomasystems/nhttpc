@@ -863,13 +863,15 @@ store_held(StreamId, Box, #h3_data{held = Held} = Data) ->
 
 -doc """
 Forget what a stream holds. A stream whose response ended before its body
-holds the stream slot of its request, and gives it back here.
+holds the stream slot of its request, and gives it back here. Its
+request checked in already, so the pool hears of the slot from here.
 """.
 -spec drop_held(nhttp_lib:stream_id(), #h3_data{}) -> #h3_data{}.
 drop_held(StreamId, #h3_data{held = Held} = Data) ->
     case maps:take(StreamId, Held) of
         {#held{slot = true}, Rest} ->
             ok = release_stream_slot(Data),
+            ok = notify_pool_released(Data),
             Data#h3_data{held = Rest};
         {#held{slot = false}, Rest} ->
             Data#h3_data{held = Rest};
@@ -1664,6 +1666,12 @@ notify_pool_error(#h3_data{pool_mgr = undefined}, _Reason) ->
 notify_pool_error(#h3_data{self = Self, pool_mgr = PoolMgr}, Reason) ->
     nhttpc_pool:connection_error(PoolMgr, Self, Reason),
     ok.
+
+-spec notify_pool_released(#h3_data{}) -> ok.
+notify_pool_released(#h3_data{pool_mgr = undefined}) ->
+    ok;
+notify_pool_released(#h3_data{self = Self, pool_mgr = PoolMgr}) ->
+    nhttpc_pool:stream_released(PoolMgr, Self).
 
 -spec notify_pool_idle_close(#h3_data{}) -> ok.
 notify_pool_idle_close(#h3_data{pool_mgr = undefined}) ->
