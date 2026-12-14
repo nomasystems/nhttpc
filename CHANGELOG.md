@@ -61,6 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stream slot until the body ends or the stream is reset. The pool then
   serves its queued checkouts at once. Before, the pool counted a free
   slot on a stream that was still open.
+- A `oneshot` request over TCP counts its connect in `timeouts.request`.
+  Before, the exchange got the full request time after the connect.
 
 ## [1.3.0] - 2026-12-02
 

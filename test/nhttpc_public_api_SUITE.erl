@@ -71,7 +71,9 @@
     h3_open_hostname_mismatch_fails/1,
     h3_tls_keys_quic_cannot_honor_are_refused/1,
     h3_oneshot_falls_back_to_tcp/1,
-    h3_open_falls_back_to_tcp/1
+    h3_open_falls_back_to_tcp/1,
+    oneshot_tcp_connect_counts_against_request/1,
+    h3_oneshot_fallback_keeps_request_deadline/1
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -133,7 +135,9 @@ groups() ->
             h3_open_hostname_mismatch_fails,
             h3_tls_keys_quic_cannot_honor_are_refused,
             h3_oneshot_falls_back_to_tcp,
-            h3_open_falls_back_to_tcp
+            h3_open_falls_back_to_tcp,
+            oneshot_tcp_connect_counts_against_request,
+            h3_oneshot_fallback_keeps_request_deadline
         ]},
         {slow_kill, [sequence], [
             cancel_unresponsive_worker_kills_after_timeout,
@@ -682,6 +686,81 @@ h3_open_falls_back_to_tcp(Config) ->
     Url = <<"https://127.0.0.1:", (integer_to_binary(?config(h2_port, Config)))/binary, "/echo">>,
     ?assertMatch({ok, #{status := 200}}, nhttpc:get(Url, Opts#{via => {conn, Conn}})),
     ok = nhttpc:close(Conn).
+
+%% The TCP exchange of a oneshot request gets the request time that its
+%% connect left, so a slow TLS handshake does not stretch the request.
+oneshot_tcp_connect_counts_against_request(Config) ->
+    {Relay, Port} = start_slow_relay(?config(h2_port, Config), 1500),
+    Url = <<"https://127.0.0.1:", (integer_to_binary(Port))/binary, "/slow/1000">>,
+    Opts = (test_ca(Config))#{versions => [http2], timeouts => #{request => 2000}},
+    {Micros, Result} = timer:tc(nhttpc, get, [Url, Opts]),
+    ct:log("oneshot over a slow handshake took ~b ms", [Micros div 1000]),
+    stop_relay(Relay),
+    ?assertEqual({error, {timeout, request}}, Result),
+    ?assert(Micros div 1000 < 2500).
+
+%% A fallback to TCP spends only what is left of the request time after
+%% the QUIC connect, its TCP connect included.
+h3_oneshot_fallback_keeps_request_deadline(Config) ->
+    {Relay, Port} = start_slow_relay(?config(h2_port, Config), 2000),
+    Url = <<"https://127.0.0.1:", (integer_to_binary(Port))/binary, "/slow/3500">>,
+    Opts = (test_ca(Config))#{
+        versions => [http3, http2], timeouts => #{connect => 1000, request => 5000}
+    },
+    {Micros, Result} = timer:tc(nhttpc, get, [Url, Opts]),
+    ct:log("oneshot fallback over a slow handshake took ~b ms", [Micros div 1000]),
+    stop_relay(Relay),
+    ?assertEqual({error, {timeout, request}}, Result),
+    ?assert(Micros div 1000 < 5500).
+
+%% A TCP relay to TargetPort that holds each connection for DelayMs before
+%% it forwards an octet, so a TLS handshake through it takes that long.
+start_slow_relay(TargetPort, DelayMs) ->
+    Owner = self(),
+    Relay = spawn(fun() ->
+        {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true}]),
+        {ok, Port} = inet:port(Listen),
+        Owner ! {relay_port, self(), Port},
+        relay_accept(Listen, TargetPort, DelayMs)
+    end),
+    receive
+        {relay_port, Relay, Port} -> {Relay, Port}
+    after 5000 -> ct:fail("the relay did not start")
+    end.
+
+relay_accept(Listen, TargetPort, DelayMs) ->
+    {ok, Client} = gen_tcp:accept(Listen),
+    timer:sleep(DelayMs),
+    {ok, Server} = gen_tcp:connect({127, 0, 0, 1}, TargetPort, [binary, {active, true}]),
+    ok = inet:setopts(Client, [{active, true}]),
+    ok = relay_loop(Client, Server),
+    relay_accept(Listen, TargetPort, DelayMs).
+
+relay_loop(Client, Server) ->
+    receive
+        {tcp, Client, Data} ->
+            relay_send(gen_tcp:send(Server, Data), Client, Server);
+        {tcp, Server, Data} ->
+            relay_send(gen_tcp:send(Client, Data), Client, Server);
+        {tcp_closed, _Socket} ->
+            relay_close(Client, Server)
+    end.
+
+relay_send(ok, Client, Server) ->
+    relay_loop(Client, Server);
+relay_send({error, _}, Client, Server) ->
+    relay_close(Client, Server).
+
+relay_close(Client, Server) ->
+    ok = gen_tcp:close(Client),
+    ok = gen_tcp:close(Server).
+
+stop_relay(Relay) ->
+    MRef = monitor(process, Relay),
+    exit(Relay, kill),
+    receive
+        {'DOWN', MRef, process, Relay, _} -> ok
+    end.
 
 fallback_timeouts() ->
     #{connect => 1000, request => 5000}.

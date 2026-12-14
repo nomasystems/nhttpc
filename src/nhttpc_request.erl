@@ -1055,35 +1055,54 @@ time_left(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
 do_poolless_tcp_exchange(
     Req, Host, Port, Transport, Opts, Timeout, MaxResponseSize, Sink, IsStreamingBody
 ) ->
+    Deadline = stream_deadline(Timeout),
     ConnectTimeout = min(5000, Timeout),
     ConnectOpts = build_connect_opts(Transport, Opts),
     case nhttp_sock:connect(Host, Port, ConnectOpts, ConnectTimeout) of
         {ok, Socket} ->
-            Protocol = detect_protocol(Socket),
             Result =
-                case {Sink, IsStreamingBody} of
-                    {none, true} ->
-                        nhttpc_stream_send:do_streaming_upload(
-                            Socket, Protocol, Req, Opts, Timeout
-                        );
-                    {none, false} ->
-                        do_request_on_connection(
-                            Socket, Protocol, Req, Timeout, MaxResponseSize, Opts
-                        );
-                    {Sink1, false} ->
-                        do_poolless_stream_with_sink(
-                            Socket, Protocol, Req, Timeout, Sink1, Opts
-                        );
-                    {Sink1, true} ->
-                        UploadResult = nhttpc_stream_send:do_streaming_upload(
-                            Socket, Protocol, Req, Opts, Timeout
-                        ),
-                        apply_sink_to_response(UploadResult, Sink1)
+                case time_left(Deadline) of
+                    0 ->
+                        nhttp_error:request_timeout(Timeout);
+                    Left ->
+                        exchange_on_socket(
+                            Socket, Req, Opts, Left, MaxResponseSize, Sink, IsStreamingBody
+                        )
                 end,
             nhttp_sock:close(Socket),
             Result;
         {error, _} = Error ->
             Error
+    end.
+
+-doc """
+Run one exchange on a connected socket with the request time that the
+connect left.
+""".
+-spec exchange_on_socket(
+    nhttp_sock:t(),
+    nhttp_lib:request(),
+    nhttpc:opts(),
+    timeout(),
+    pos_integer() | infinity,
+    body_sink(),
+    boolean()
+) ->
+    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
+exchange_on_socket(Socket, Req, Opts, Timeout, MaxResponseSize, Sink, IsStreamingBody) ->
+    Protocol = detect_protocol(Socket),
+    case {Sink, IsStreamingBody} of
+        {none, true} ->
+            nhttpc_stream_send:do_streaming_upload(Socket, Protocol, Req, Opts, Timeout);
+        {none, false} ->
+            do_request_on_connection(Socket, Protocol, Req, Timeout, MaxResponseSize, Opts);
+        {Sink1, false} ->
+            do_poolless_stream_with_sink(Socket, Protocol, Req, Timeout, Sink1, Opts);
+        {Sink1, true} ->
+            UploadResult = nhttpc_stream_send:do_streaming_upload(
+                Socket, Protocol, Req, Opts, Timeout
+            ),
+            apply_sink_to_response(UploadResult, Sink1)
     end.
 
 -spec do_request_on_connection(
