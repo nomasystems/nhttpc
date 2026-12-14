@@ -40,7 +40,8 @@
 %% HTTPS through proxy tests
 -export([
     proxy_https_tunnel/1,
-    proxy_https_request/1
+    proxy_https_request/1,
+    proxy_https_offers_only_tls_versions/1
 ]).
 
 %% Proxy parsing edge case tests
@@ -103,7 +104,8 @@ groups() ->
         ]},
         {https, [sequence], [
             proxy_https_tunnel,
-            proxy_https_request
+            proxy_https_request,
+            proxy_https_offers_only_tls_versions
         ]},
         {pool, [sequence], [
             proxy_pool_basic
@@ -1049,3 +1051,43 @@ start_target_server_ssl(CertFile, KeyFile) ->
         {error, Reason} ->
             {error, Reason}
     end.
+
+%% A TLS connection through a CONNECT proxy offers only `tls_versions`, so
+%% a target that accepts TLS 1.2 only refuses an offer of TLS 1.3.
+proxy_https_offers_only_tls_versions(Config) ->
+    ProxyPort = get_proxy_port(proplists:get_value(proxy_ref, Config)),
+    {ok, Target, TargetPort} = start_target_server_tls12(
+        proplists:get_value(certfile, Config), proplists:get_value(keyfile, Config)
+    ),
+    Opts = #{
+        host => <<"127.0.0.1">>,
+        port => TargetPort,
+        transport => ssl,
+        protocols => [http1_1],
+        verify => verify_none,
+        proxy => #{host => <<"127.0.0.1">>, port => ProxyPort}
+    },
+    {ok, Refused} = nhttpc_conn:start_link(Opts#{tls_versions => ['tlsv1.3']}),
+    unlink(Refused),
+    MRef = monitor(process, Refused),
+    receive
+        {'DOWN', MRef, process, Refused, Reason} ->
+            ?assertMatch({shutdown, {tls_alert, {protocol_version, _}}}, Reason)
+    after 5000 ->
+        ct:fail("the connection through the proxy did not fail")
+    end,
+    {ok, Accepted} = nhttpc_conn:start_link(Opts#{tls_versions => ['tlsv1.2']}),
+    ?assertEqual(ok, nhttpc_conn:wait_ready(Accepted, 5000)),
+    nhttpc_conn:stop(Accepted),
+    nhttpc_test_server:stop(Target).
+
+start_target_server_tls12(CertFile, KeyFile) ->
+    {ok, Pid} = nhttp:start_link(target_https_tls12_server, #{
+        port => 0,
+        handler => nhttp_test_handler,
+        versions => [http1_1],
+        tls => #{certfile => CertFile, keyfile => KeyFile, extra => [{versions, ['tlsv1.2']}]}
+    }),
+    unlink(Pid),
+    {ok, Port} = nhttp:get_port(Pid),
+    {ok, Pid, Port}.

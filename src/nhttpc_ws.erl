@@ -54,7 +54,7 @@ envelope; no parallel tag stream is emitted.
     connect_timeout => timeout(),
     idle_timeout => timeout(),
     ping_interval => pos_integer() | undefined,
-    ssl_opts => [ssl:tls_client_option()],
+    tls => nhttp_sock:connect_opts(),
     handle_ref => reference()
 }.
 
@@ -211,17 +211,12 @@ system_terminate(Reason, _Parent, _Debug, State) ->
 build_connect_opts(tcp, _Opts) ->
     #{transport => tcp};
 build_connect_opts(ssl, Opts) ->
-    UserSslOpts = maps:get(ssl_opts, Opts, []),
-    BaseSslOpts = #{
+    Base = #{
         transport => ssl,
         alpn_advertised_protocols => [<<"http/1.1">>],
-        verify => verify_peer,
-        versions => ['tlsv1.2', 'tlsv1.3']
+        verify => verify_peer
     },
-    case UserSslOpts of
-        [] -> BaseSslOpts;
-        _ -> lists:foldl(fun({K, V}, Acc) -> Acc#{K => V} end, BaseSslOpts, UserSslOpts)
-    end.
+    maps:merge(Base, maps:get(tls, Opts, #{})).
 
 -spec build_host_header(binary(), inet:port_number(), tcp | ssl) -> binary().
 build_host_header(Host, 80, tcp) -> Host;

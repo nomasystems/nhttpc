@@ -143,7 +143,13 @@ build_ssl_options(TargetHost, SslOpts) ->
             Protocols -> [{alpn_advertised_protocols, Protocols}]
         end,
 
-    BaseOpts ++ CaOpts ++ AlpnOpts.
+    VersionOpts =
+        case maps:get(tls_versions, SslOpts, undefined) of
+            undefined -> [];
+            Versions -> [{versions, Versions}]
+        end,
+
+    BaseOpts ++ CaOpts ++ AlpnOpts ++ VersionOpts.
 
 -spec connect_to_proxy(binary(), inet:port_number(), timeout()) ->
     {ok, gen_tcp:socket()} | {error, nhttpc_error:any_reason()}.

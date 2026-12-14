@@ -243,6 +243,13 @@ TLS map. Verify-peer is the default; system CAs come from
 #{tls => #{supported_groups => [x25519, secp256r1]}}
 ```
 
+The TLS handshake on TCP offers only the protocol versions of `versions`.
+The values are `'tlsv1.2'` and `'tlsv1.3'`. Any other value gives
+`{invalid_opts, {bad_tls_versions, Versions}}`. On TCP, `extra` sets only
+the named keys of `tls` and the keys `nodelay`, `send_timeout` and
+`buffer`. Other `ssl` options in `extra` have no effect. An option in
+`extra` overrides the named key of the same name.
+
 There is no `transport` option. The wire transport is derived from
 URL scheme + presence of `tls` + chosen `versions`:
 
@@ -874,7 +881,7 @@ init([]) ->
     verify => verify_none | verify_peer,
     server_name_indication => inet:hostname() | disable,
     wildcard_hostname => boolean(),
-    versions => [ssl:protocol_version()],
+    versions => ['tlsv1.2' | 'tlsv1.3'],
     alpn_advertised_protocols => [binary()],
     supported_groups => [ssl:group()],
     extra => [ssl:tls_client_option()]
@@ -1786,7 +1793,7 @@ host_to_binary(Host) when is_tuple(Host) -> list_to_binary(inet:ntoa(Host)).
 
 -spec maybe_add_tls(map(), undefined | map()) -> map().
 maybe_add_tls(ConnOpts, undefined) -> ConnOpts;
-maybe_add_tls(ConnOpts, TlsMap) -> maps:merge(ConnOpts, TlsMap).
+maybe_add_tls(ConnOpts, TlsMap) -> maps:merge(ConnOpts, nhttpc_opts:tls_connect_opts(TlsMap)).
 
 -doc """
 Open a standalone connection to `Target`, returning an opaque
@@ -1834,23 +1841,6 @@ do_ws_open(Url, Opts) ->
             {error, ws_connect_error(Reason)}
     end.
 
--spec tls_to_ssl_opts(map()) -> [ssl:tls_client_option()].
-tls_to_ssl_opts(Tls) ->
-    Pairs = [
-        {verify, verify},
-        {cacerts, cacerts},
-        {cacertfile, cacertfile},
-        {certfile, certfile},
-        {keyfile, keyfile},
-        {server_name_indication, server_name_indication},
-        {versions, versions},
-        {alpn_advertised_protocols, alpn_advertised_protocols},
-        {supported_groups, supported_groups}
-    ],
-    Base = [{K, V} || {MapK, K} <- Pairs, {ok, V} <- [maps:find(MapK, Tls)]],
-    Extra = maps:get(extra, Tls, []),
-    Base ++ Extra.
-
 -spec ws_connect_error(term()) -> error().
 ws_connect_error({unexpected_status, Status}) ->
     {protocol_error, http1_1, {unexpected_status, Status}};
@@ -1883,7 +1873,10 @@ ws_open(Url, Opts) when is_binary(Url) ->
             {pool, _} ->
                 nhttpc_error:invalid_opts(ws_via_not_oneshot);
             oneshot ->
-                do_ws_open(Url, Opts)
+                maybe
+                    ok ?= nhttpc_opts:validate_tls_versions(Opts),
+                    do_ws_open(Url, Opts)
+                end
         end,
     nhttpc_error:wrap_result(Result).
 
@@ -1909,7 +1902,7 @@ ws_opt_protocols(Acc, _) -> Acc.
 
 -spec ws_opt_tls(map(), opts()) -> map().
 ws_opt_tls(Acc, #{tls := Tls}) when is_map(Tls) ->
-    Acc#{ssl_opts => tls_to_ssl_opts(Tls)};
+    Acc#{tls => nhttpc_opts:tls_connect_opts(Tls)};
 ws_opt_tls(Acc, _) ->
     Acc.
 

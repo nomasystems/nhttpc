@@ -61,6 +61,8 @@ rule.
     timeout/2,
     timeout/3,
     tls/1,
+    tls_connect_opts/1,
+    validate_tls_versions/1,
     versions/1,
     versions/2
 ]).
@@ -74,6 +76,23 @@ rule.
 -define(DEFAULT_IDLE_TIMEOUT, 60_000).
 -define(DEFAULT_MAX_STREAMS_PER_CONNECTION, 1 bsl 29).
 -define(MAX_STREAMS_PER_CONNECTION_BOUND, (1 bsl 30) - 1).
+-define(TLS_CONNECT_KEYS, [
+    certfile,
+    keyfile,
+    certs_keys,
+    cacertfile,
+    cacerts,
+    alpn_advertised_protocols,
+    verify,
+    server_name_indication,
+    tls_versions,
+    supported_groups,
+    wildcard_hostname,
+    nodelay,
+    send_timeout,
+    buffer
+]).
+-define(TLS_VERSIONS, ['tlsv1.2', 'tlsv1.3']).
 
 %%%-----------------------------------------------------------------------------
 %% NORMALISATION
@@ -88,6 +107,7 @@ normalize(Opts) when is_map(Opts) ->
         ok = validate_keys(Opts, request_keys()),
         ok = validate_cookie_jar(Opts),
         ok = validate_http3_tls(Opts),
+        ok = throw_invalid(validate_tls_versions(Opts)),
         {ok, Opts}
     catch
         throw:{invalid_opts, _} = Reason ->
@@ -109,6 +129,7 @@ normalize_pool(Opts) when is_map(Opts) ->
         ok = validate_max_streams_per_connection(Opts),
         ok = validate_send_queue_bounds(Opts),
         ok = validate_http3_tls(Opts),
+        ok = throw_invalid(validate_tls_versions(Opts)),
         {ok, Opts}
     catch
         throw:{invalid_opts, _} = Reason ->
@@ -233,6 +254,29 @@ tls(Opts) ->
     maps:get(tls, Opts, undefined).
 
 -doc """
+The keys of `nhttp_sock:connect_opts()` that a `tls` option sets. The
+options of `extra` override the named keys, `versions` becomes
+`tls_versions`, and a key that `nhttp_sock` does not take is dropped.
+""".
+-spec tls_connect_opts(nhttpc:tls_opts()) -> nhttp_sock:connect_opts().
+tls_connect_opts(Tls) ->
+    Flat = lists:foldl(fun put_tls_option/2, maps:remove(extra, Tls), maps:get(extra, Tls, [])),
+    maps:with(?TLS_CONNECT_KEYS, rename_tls_versions(Flat)).
+
+-doc """
+Check that the TLS versions of the `tls` option, `extra` included, are a
+non-empty list of `'tlsv1.2'` and `'tlsv1.3'`.
+""".
+-spec validate_tls_versions(map()) -> ok | {error, {invalid_opts, {bad_tls_versions, term()}}}.
+validate_tls_versions(#{tls := Tls}) when is_map(Tls) ->
+    case tls_connect_opts(Tls) of
+        #{tls_versions := Versions} -> check_tls_versions(Versions);
+        #{} -> ok
+    end;
+validate_tls_versions(_Opts) ->
+    ok.
+
+-doc """
 Versions list with default `[http2, http1_1]`. Use `versions/2` to
 override the default (e.g. pool init that prefers a different order).
 """.
@@ -269,6 +313,33 @@ validate_cookie_jar(#{cookie_jar := Other}) ->
     throw({invalid_opts, {bad_cookie_jar, Other}});
 validate_cookie_jar(_Opts) ->
     ok.
+
+-spec throw_invalid(ok | {error, {invalid_opts, term()}}) -> ok.
+throw_invalid(ok) ->
+    ok;
+throw_invalid({error, {invalid_opts, _} = Reason}) ->
+    throw(Reason).
+
+-spec check_tls_versions(term()) -> ok | {error, {invalid_opts, {bad_tls_versions, term()}}}.
+check_tls_versions([_ | _] = Versions) ->
+    case [V || V <- Versions, not lists:member(V, ?TLS_VERSIONS)] of
+        [] -> ok;
+        [_ | _] -> {error, {invalid_opts, {bad_tls_versions, Versions}}}
+    end;
+check_tls_versions(Versions) ->
+    {error, {invalid_opts, {bad_tls_versions, Versions}}}.
+
+-spec put_tls_option(ssl:tls_client_option(), map()) -> map().
+put_tls_option({Key, Value}, Acc) ->
+    Acc#{Key => Value};
+put_tls_option(_Option, Acc) ->
+    Acc.
+
+-spec rename_tls_versions(map()) -> map().
+rename_tls_versions(#{versions := Versions} = Opts) ->
+    (maps:remove(versions, Opts))#{tls_versions => Versions};
+rename_tls_versions(Opts) ->
+    Opts.
 
 -doc """
 Refuse the `tls` keys that a QUIC connect cannot honor when `versions`

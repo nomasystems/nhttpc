@@ -646,7 +646,7 @@ build_connect_opts(Transport, Opts) ->
             undefined ->
                 BaseOpts;
             TlsMap ->
-                maps:merge(BaseOpts, normalize_tls_map(TlsMap))
+                maps:merge(BaseOpts, nhttpc_opts:tls_connect_opts(TlsMap))
         end,
     apply_tls_defaults(Transport, UserOpts).
 
@@ -902,24 +902,6 @@ poolless_exchange(Req, UrlInfo, EffectiveOpts, Sink) ->
                 MaxResponseSize,
                 Sink,
                 IsStreamingBody
-            )
-    end.
-
--spec normalize_tls_map(nhttpc:tls_opts()) -> map().
-normalize_tls_map(Tls) ->
-    Extra = maps:get(extra, Tls, []),
-    Base = maps:remove(extra, Tls),
-    case Extra of
-        [] ->
-            Base;
-        _ ->
-            lists:foldl(
-                fun
-                    ({K, V}, Acc) -> Acc#{K => V};
-                    (_, Acc) -> Acc
-                end,
-                Base,
-                Extra
             )
     end.
 

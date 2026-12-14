@@ -27,6 +27,9 @@
     pre_1_0_transport_key_is_unknown/1,
     pre_1_0_stream_to_key_is_unknown/1,
     conn_h2_codec_bound_is_unreachable_by_default/1,
+    tls_versions_outside_tls12_and_tls13_are_refused/1,
+    tls_connect_opts_renames_versions/1,
+    tls_connect_opts_extra_overrides_named_keys/1,
     timeout_accessor_uses_default/1,
     timeout_accessor_reads_canonical/1,
     versions_accessor_default/1
@@ -39,6 +42,7 @@ all() ->
     [
         {group, transport_derivation},
         {group, validation},
+        {group, tls_connect_opts},
         {group, accessors}
     ].
 
@@ -57,7 +61,12 @@ groups() ->
             pre_1_0_ssl_options_key_is_unknown,
             pre_1_0_transport_key_is_unknown,
             pre_1_0_stream_to_key_is_unknown,
-            conn_h2_codec_bound_is_unreachable_by_default
+            conn_h2_codec_bound_is_unreachable_by_default,
+            tls_versions_outside_tls12_and_tls13_are_refused
+        ]},
+        {tls_connect_opts, [parallel], [
+            tls_connect_opts_renames_versions,
+            tls_connect_opts_extra_overrides_named_keys
         ]},
         {accessors, [parallel], [
             timeout_accessor_uses_default,
@@ -138,6 +147,54 @@ conn_h2_codec_bound_is_unreachable_by_default(_Config) ->
             )
         end,
         [CodecBound, CodecBound + 1, 0, -1, infinity, <<"1">>]
+    ).
+
+tls_versions_outside_tls12_and_tls13_are_refused(_Config) ->
+    Pool = #{host => <<"x">>, port => 443},
+    lists:foreach(
+        fun(Versions) ->
+            Opts = #{tls => #{versions => Versions}},
+            ?assertMatch({ok, _}, nhttpc_opts:normalize(Opts)),
+            ?assertMatch({ok, _}, nhttpc_opts:normalize_pool(maps:merge(Pool, Opts)))
+        end,
+        [['tlsv1.2'], ['tlsv1.3'], ['tlsv1.3', 'tlsv1.2']]
+    ),
+    lists:foreach(
+        fun({Tls, Bad}) ->
+            Expected = {error, {invalid_opts, {bad_tls_versions, Bad}}},
+            ?assertEqual(Expected, nhttpc_opts:normalize(#{tls => Tls})),
+            ?assertEqual(Expected, nhttpc_opts:normalize_pool(Pool#{tls => Tls}))
+        end,
+        [
+            {#{versions => ['tlsv1.1']}, ['tlsv1.1']},
+            {#{versions => ['tlsv1.2', 'tlsv1.1']}, ['tlsv1.2', 'tlsv1.1']},
+            {#{versions => []}, []},
+            {#{versions => 'tlsv1.3'}, 'tlsv1.3'},
+            {#{versions => ['tlsv1.3'], extra => [{versions, [tlsv1]}]}, [tlsv1]}
+        ]
+    ).
+
+tls_connect_opts_renames_versions(_Config) ->
+    ?assertEqual(
+        #{tls_versions => ['tlsv1.3'], cacertfile => "ca.pem"},
+        nhttpc_opts:tls_connect_opts(#{versions => ['tlsv1.3'], cacertfile => "ca.pem"})
+    ).
+
+tls_connect_opts_extra_overrides_named_keys(_Config) ->
+    Tls = #{
+        versions => ['tlsv1.2'],
+        verify => verify_peer,
+        extra => [
+            {versions, ['tlsv1.3']},
+            {verify, verify_none},
+            {nodelay, true},
+            {depth, 3},
+            inet6
+        ]
+    },
+    ?assertEqual(
+        #{tls_versions => ['tlsv1.3'], verify => verify_none, nodelay => true},
+        nhttpc_opts:tls_connect_opts(Tls)
     ).
 
 pre_1_0_timeout_key_is_unknown(_Config) ->
