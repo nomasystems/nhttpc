@@ -88,7 +88,7 @@
     build_connect_opts_ssl_versions/1,
     build_connect_opts_ssl_alpn/1,
     build_connect_opts_ssl_wildcard_hostname/1,
-    build_connect_opts_unknown_ssl_opt/1
+    build_connect_opts_drops_unknown_ssl_opt/1
 ]).
 
 %% Host header tests
@@ -182,7 +182,7 @@ groups() ->
             build_connect_opts_ssl_versions,
             build_connect_opts_ssl_alpn,
             build_connect_opts_ssl_wildcard_hostname,
-            build_connect_opts_unknown_ssl_opt
+            build_connect_opts_drops_unknown_ssl_opt
         ]},
         {host_header, [parallel], [
             add_host_header_ssl_default_port,
@@ -466,7 +466,7 @@ build_connect_opts_ssl_versions(_Config) ->
     Versions = ['tlsv1.2', 'tlsv1.3'],
     Opts = #{tls => #{versions => Versions}},
     Result = nhttpc_request:build_connect_opts(ssl, Opts),
-    ?assertEqual(Versions, maps:get(versions, Result)).
+    ?assertEqual(Versions, maps:get(tls_versions, Result)).
 
 build_connect_opts_ssl_alpn(_Config) ->
     Alpn = [<<"h2">>, <<"http/1.1">>],
@@ -479,11 +479,10 @@ build_connect_opts_ssl_wildcard_hostname(_Config) ->
     Result = nhttpc_request:build_connect_opts(ssl, Opts),
     ?assertEqual(true, maps:get(wildcard_hostname, Result)).
 
-build_connect_opts_unknown_ssl_opt(_Config) ->
-    %% `extra` provides the escape hatch for keys we don't know about.
+build_connect_opts_drops_unknown_ssl_opt(_Config) ->
     Opts = #{tls => #{extra => [{unknown_option, some_value}]}},
     Result = nhttpc_request:build_connect_opts(ssl, Opts),
-    ?assertEqual(some_value, maps:get(unknown_option, Result)).
+    ?assertEqual(error, maps:find(unknown_option, Result)).
 
 %%%-----------------------------------------------------------------------------
 %%% HOST HEADER TESTS

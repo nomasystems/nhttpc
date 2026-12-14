@@ -163,6 +163,7 @@ timeout.
     verify => verify_none | verify_peer,
     server_name_indication => inet:hostname() | disable,
     wildcard_hostname => boolean(),
+    tls_versions => ['tlsv1.2' | 'tlsv1.3'],
     supported_groups => [ssl:group()],
     otel => boolean() | #{traces => boolean(), metrics => boolean()},
     proxy => nhttpc_proxy:proxy_opts(),
@@ -3070,6 +3071,7 @@ build_connect_opts(Opts) ->
             verify,
             server_name_indication,
             wildcard_hostname,
+            tls_versions,
             supported_groups
         ]
     ),
@@ -3092,7 +3094,8 @@ build_proxy_ssl_opts(ConnectOpts) ->
         certfile,
         keyfile,
         server_name_indication,
-        alpn_advertised_protocols
+        alpn_advertised_protocols,
+        tls_versions
     ],
     maps:with(Keys, ConnectOpts).
 

@@ -756,7 +756,7 @@ init({Ref, Tab, Opts}) ->
     ConnOpts1 =
         case nhttpc_opts:tls(Opts) of
             undefined -> ConnOpts0;
-            TlsMap -> maps:merge(ConnOpts0, flatten_tls(TlsMap))
+            TlsMap -> maps:merge(ConnOpts0, nhttpc_opts:tls_connect_opts(TlsMap))
         end,
     ConnOptsWithExtras =
         case maps:find(otel, Opts) of
@@ -2542,19 +2542,6 @@ emit_pool_timeout(false, _Ref) ->
     ok;
 emit_pool_timeout(Config, Ref) ->
     nhttpc_telemetry:client_pool_timeout(Config, #{pool => Ref}).
-
--spec flatten_tls(nhttpc:tls_opts()) -> map().
-flatten_tls(Tls) ->
-    Extra = maps:get(extra, Tls, []),
-    Base = maps:remove(extra, Tls),
-    lists:foldl(
-        fun
-            ({K, V}, Acc) -> Acc#{K => V};
-            (_, Acc) -> Acc
-        end,
-        Base,
-        Extra
-    ).
 
 -doc """
 A monotonic clock that fits an unsigned atomics slot. `monotonic_time/1`

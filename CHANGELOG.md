@@ -22,13 +22,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `http3` in `versions`, `tls` keys that QUIC cannot honor give
   `{invalid_opts, {http3_tls_option, Key}}`.
 - `nhttpc:open/2` waits up to `timeouts.connect`, not a fixed five seconds.
+- `tls.versions` takes `'tlsv1.2'` and `'tlsv1.3'` only. Other values give
+  `{invalid_opts, {bad_tls_versions, Versions}}`, from `ws_open/2` too.
+- WebSocket honors `tls.certs_keys` and `tls.wildcard_hostname`.
 
 ### Security
 
 - HTTP/3 no longer skips certificate verification.
+- TLS over TCP offers only `tls.versions`. A server that supports none of
+  them fails the handshake.
 
 ### Fixed
 
+- `tls.versions` reaches the TLS handshake on every TCP path.
 - HTTP/3: a cancelled or aborted pooled request also sends STOP_SENDING
   (RFC 9114 Section 4.1.1).
 - HTTP/3: stop server uni streams of an unknown type (RFC 9114 Section 6.2).
