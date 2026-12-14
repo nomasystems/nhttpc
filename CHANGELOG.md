@@ -65,9 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before, the exchange got the full request time after the connect.
 - A `oneshot` request or stream over TLS offers in ALPN only the versions
   in `versions`, and uses no other version. A `tls` option with
-  `alpn_advertised_protocols` still sets the offer. A `oneshot` request to
-  an `http` URL with `versions => [http2]` uses HTTP/2 with prior
-  knowledge, not HTTP/1.1.
+  `alpn_advertised_protocols` still sets the offer. When the server
+  selects a protocol outside `versions` from that offer, the request fails
+  with `{tls_error, {handshake, {alpn, {protocol_not_allowed, Token}}}}`.
+  A `oneshot` request to an `http` URL with `versions => [http2]` uses
+  HTTP/2 with prior knowledge, not HTTP/1.1.
 
 ## [1.3.0] - 2026-12-02
 

@@ -657,23 +657,38 @@ base_connect_opts(ssl, Opts) ->
     #{transport => ssl, alpn_advertised_protocols => nhttpc_opts:alpn(nhttpc_opts:versions(Opts))}.
 
 -doc """
-The ALPN protocol when `Versions` allows it. With no ALPN: HTTP/1.1,
-or HTTP/2 with prior knowledge when `Versions` leaves HTTP/1.1 out.
+The protocol of a connected socket. With ALPN it is the protocol that the
+server selected (RFC 7301), and a protocol that `Versions` leaves out is an
+error: the client cannot speak another protocol on that connection.
+Without ALPN it is HTTP/1.1, or HTTP/2 with prior knowledge when
+`Versions` leaves HTTP/1.1 out.
 """.
--spec detect_protocol(nhttp_sock:t(), [nhttp_lib:version()]) -> http1_1 | http2.
+-spec detect_protocol(nhttp_sock:t(), [nhttp_lib:version()]) ->
+    {ok, http1_1 | http2} | {error, nhttpc_error:any_reason()}.
 detect_protocol(Socket, Versions) ->
     case nhttp_sock:negotiated_protocol(Socket) of
-        {ok, <<"h2">>} -> allowed_or(http2, http1_1, Versions);
-        {error, no_alpn} -> allowed_or(http1_1, http2, Versions);
-        _Other -> http1_1
+        {ok, Token} -> negotiated(alpn_version(Token), Token, Versions);
+        {error, no_alpn} -> {ok, without_alpn(Versions)}
     end.
 
--spec allowed_or(Version, Version, [nhttp_lib:version()]) -> Version when
-    Version :: http1_1 | http2.
-allowed_or(Version, Fallback, Versions) ->
+-spec negotiated(http1_1 | http2 | undefined, binary(), [nhttp_lib:version()]) ->
+    {ok, http1_1 | http2} | {error, nhttpc_error:any_reason()}.
+negotiated(Version, Token, Versions) ->
     case lists:member(Version, Versions) of
-        true -> Version;
-        false -> Fallback
+        true -> {ok, Version};
+        false -> nhttp_error:alpn_error({protocol_not_allowed, Token})
+    end.
+
+-spec alpn_version(binary()) -> http1_1 | http2 | undefined.
+alpn_version(<<"h2">>) -> http2;
+alpn_version(<<"http/1.1">>) -> http1_1;
+alpn_version(_Token) -> undefined.
+
+-spec without_alpn([nhttp_lib:version()]) -> http1_1 | http2.
+without_alpn(Versions) ->
+    case lists:member(http1_1, Versions) of
+        true -> http1_1;
+        false -> http2
     end.
 
 -spec do_pooled_request(nhttp_lib:request(), nhttpc_url:http_url_info(), term(), nhttpc:opts()) ->
@@ -1093,19 +1108,21 @@ connect left.
 ) ->
     {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
 exchange_on_socket(Socket, Req, Opts, Timeout, MaxResponseSize, Sink, IsStreamingBody) ->
-    Protocol = detect_protocol(Socket, nhttpc_opts:versions(Opts)),
-    case {Sink, IsStreamingBody} of
-        {none, true} ->
-            nhttpc_stream_send:do_streaming_upload(Socket, Protocol, Req, Opts, Timeout);
-        {none, false} ->
-            do_request_on_connection(Socket, Protocol, Req, Timeout, MaxResponseSize, Opts);
-        {Sink1, false} ->
-            do_poolless_stream_with_sink(Socket, Protocol, Req, Timeout, Sink1, Opts);
-        {Sink1, true} ->
-            UploadResult = nhttpc_stream_send:do_streaming_upload(
-                Socket, Protocol, Req, Opts, Timeout
-            ),
-            apply_sink_to_response(UploadResult, Sink1)
+    maybe
+        {ok, Protocol} ?= detect_protocol(Socket, nhttpc_opts:versions(Opts)),
+        case {Sink, IsStreamingBody} of
+            {none, true} ->
+                nhttpc_stream_send:do_streaming_upload(Socket, Protocol, Req, Opts, Timeout);
+            {none, false} ->
+                do_request_on_connection(Socket, Protocol, Req, Timeout, MaxResponseSize, Opts);
+            {Sink1, false} ->
+                do_poolless_stream_with_sink(Socket, Protocol, Req, Timeout, Sink1, Opts);
+            {Sink1, true} ->
+                UploadResult = nhttpc_stream_send:do_streaming_upload(
+                    Socket, Protocol, Req, Opts, Timeout
+                ),
+                apply_sink_to_response(UploadResult, Sink1)
+        end
     end.
 
 -spec do_request_on_connection(

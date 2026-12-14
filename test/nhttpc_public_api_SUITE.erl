@@ -76,7 +76,10 @@
     h3_oneshot_fallback_keeps_request_deadline/1,
     oneshot_tcp_offers_only_versions/1,
     h3_oneshot_fallback_offers_only_tcp_versions/1,
-    oneshot_cleartext_http2_uses_prior_knowledge/1
+    oneshot_cleartext_http2_uses_prior_knowledge/1,
+    oneshot_negotiated_http1_outside_versions_fails/1,
+    oneshot_negotiated_h2_outside_versions_fails/1,
+    oneshot_stream_negotiated_outside_versions_fails/1
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -143,7 +146,10 @@ groups() ->
             h3_oneshot_fallback_keeps_request_deadline,
             oneshot_tcp_offers_only_versions,
             h3_oneshot_fallback_offers_only_tcp_versions,
-            oneshot_cleartext_http2_uses_prior_knowledge
+            oneshot_cleartext_http2_uses_prior_knowledge,
+            oneshot_negotiated_http1_outside_versions_fails,
+            oneshot_negotiated_h2_outside_versions_fails,
+            oneshot_stream_negotiated_outside_versions_fails
         ]},
         {slow_kill, [sequence], [
             cancel_unresponsive_worker_kills_after_timeout,
@@ -767,6 +773,47 @@ oneshot_cleartext_http2_uses_prior_knowledge(Config) ->
     Url = <<"http://127.0.0.1:", (integer_to_binary(?config(h2c_port, Config)))/binary, "/echo">>,
     Opts = #{versions => [http2], timeouts => fallback_timeouts()},
     ?assertMatch({ok, #{status := 200}}, nhttpc:get(Url, Opts)).
+
+%% An explicit ALPN offer can hold a protocol that `versions` leaves out. The
+%% server can then select it, and the client cannot speak another protocol
+%% on that connection, so the request fails.
+oneshot_negotiated_http1_outside_versions_fails(Config) ->
+    Url = <<"https://127.0.0.1:", (integer_to_binary(?config(h1_port, Config)))/binary, "/echo">>,
+    ?assertEqual(
+        {error, {tls_error, {handshake, {alpn, {protocol_not_allowed, <<"http/1.1">>}}}}},
+        nhttpc:get(Url, alpn_override_opts([http2], Config))
+    ).
+
+oneshot_negotiated_h2_outside_versions_fails(Config) ->
+    Url = <<"https://127.0.0.1:", (integer_to_binary(?config(h2_port, Config)))/binary, "/echo">>,
+    ?assertEqual(
+        {error, {tls_error, {handshake, {alpn, {protocol_not_allowed, <<"h2">>}}}}},
+        nhttpc:get(Url, alpn_override_opts([http1_1], Config))
+    ).
+
+oneshot_stream_negotiated_outside_versions_fails(Config) ->
+    Url = <<"https://127.0.0.1:", (integer_to_binary(?config(h1_port, Config)))/binary, "/echo">>,
+    {ok, Req} = nhttpc:url(get, Url),
+    {ok, Handle} = nhttpc:stream(Req, alpn_override_opts([http2], Config)),
+    receive
+        {nhttpc, Handle, {error, Reason}} ->
+            ?assertEqual(
+                {tls_error, {handshake, {alpn, {protocol_not_allowed, <<"http/1.1">>}}}}, Reason
+            );
+        {nhttpc, Handle, Event} ->
+            ct:fail("stream event before the error: ~p", [Event])
+    after 5000 -> ct:fail("the stream did not fail")
+    end.
+
+alpn_override_opts(Versions, Config) ->
+    #{
+        versions => Versions,
+        tls => #{
+            cacertfile => ?config(ca_file, Config),
+            alpn_advertised_protocols => [<<"h2">>, <<"http/1.1">>]
+        },
+        timeouts => fallback_timeouts()
+    }.
 
 %% A TCP relay to TargetPort that holds each connection for DelayMs before
 %% it forwards an octet, so a TLS handshake through it takes that long.

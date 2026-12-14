@@ -646,6 +646,22 @@ complete_connection(#conn_data{protocol = http1_1, socket = Socket} = Data) ->
             exit({error, Reason})
     end.
 
+-doc """
+Go on with a connected socket in the protocol that it negotiated. A
+protocol outside `protocols` fails the connect like a socket error.
+""".
+-spec connected(nhttp_sock:t(), #conn_data{}) -> no_return().
+connected(Socket, #conn_data{protocols = Protocols} = Data) ->
+    case nhttpc_request:detect_protocol(Socket, Protocols) of
+        {ok, Protocol} ->
+            complete_connection(Data#conn_data{socket = Socket, protocol = Protocol});
+        {error, Reason} ->
+            ok = nhttp_sock:close(Socket),
+            emit_connect_error(Data, Reason),
+            notify_pool_error(Data, Reason),
+            exit({shutdown, Reason})
+    end.
+
 -spec connecting_loop(#conn_data{}) -> no_return().
 connecting_loop(
     #conn_data{
@@ -656,10 +672,7 @@ connecting_loop(
 ) ->
     receive
         {connect_result, {ok, Socket}} ->
-            Data1 = clear_connector_mref(Data),
-            Protocol = nhttpc_request:detect_protocol(Socket, Data1#conn_data.protocols),
-            Data2 = Data1#conn_data{socket = Socket, protocol = Protocol},
-            complete_connection(Data2);
+            connected(Socket, clear_connector_mref(Data));
         {connect_result, {error, Reason}} ->
             Data1 = clear_connector_mref(Data),
             emit_connect_error(Data1, Reason),
