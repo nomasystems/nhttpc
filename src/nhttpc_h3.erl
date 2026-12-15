@@ -42,8 +42,7 @@ header-to-response conversion is needed.
 %% EXPORTS - ACTION EXECUTION (LIBRARY MODE)
 %%%-----------------------------------------------------------------------------
 -export([
-    execute_actions_flush/2,
-    execute_actions_noflush/2
+    execute_actions_flush/2
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -266,34 +265,6 @@ execute_actions_flush(Ctx, [{send_fin, StreamId, Data} | Rest]) ->
     end;
 execute_actions_flush(_Ctx, [{close_connection, Code, _Reason} | _Rest]) ->
     {close, Code}.
-
--doc """
-Execute H3 actions without flushing FIN sends (library mode).
-Used for request batching. Non-FIN sends (control/encoder/decoder streams)
-are sent immediately via `lib_send/3`. FIN sends use `lib_send_fin_noflush/3`
-so the caller can batch multiple requests before a single
-`nquic_lib:flush_notimers/1`.
-""".
--spec execute_actions_noflush(nquic:ctx(), [nhttp_h3:action()]) ->
-    {ok, nquic:ctx()}
-    | {error, nhttpc_error:any_reason(), nquic:ctx()}
-    | {close, non_neg_integer(), nquic:ctx()}.
-execute_actions_noflush(Ctx, []) ->
-    {ok, Ctx};
-execute_actions_noflush(Ctx, [{send, StreamId, Data} | Rest]) ->
-    case nquic_lib:send(Ctx, StreamId, Data) of
-        {ok, Ctx1} -> execute_actions_noflush(Ctx1, Rest);
-        {error, Reason} -> {error, Reason, Ctx};
-        {error, _, _} = Error -> Error
-    end;
-execute_actions_noflush(Ctx, [{send_fin, StreamId, Data} | Rest]) ->
-    case nquic_lib:send_fin_noflush(Ctx, StreamId, Data) of
-        {ok, Ctx1} -> execute_actions_noflush(Ctx1, Rest);
-        {error, Reason} -> {error, Reason, Ctx};
-        {error, _, _} = Error -> Error
-    end;
-execute_actions_noflush(Ctx, [{close_connection, Code, _Reason} | _Rest]) ->
-    {close, Code, Ctx}.
 
 %%%-----------------------------------------------------------------------------
 %% REQUEST BODY

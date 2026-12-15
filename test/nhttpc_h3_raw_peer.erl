@@ -19,6 +19,7 @@ says:
   and reports its size when FIN arrives.
 - `respond_unread`: like `respond_early`, but the peer never reads the
   body, so the stream window of the client stays closed.
+- `hold_unread`: the peer reads no octet of the body and does not answer.
 - `reset_unread`: a request whose body is still open gets
   RESET_STREAM(H3_INTERNAL_ERROR) on the response, and the peer never
   reads the body.
@@ -54,6 +55,7 @@ client sends. This peer can.
     | stop_then_respond
     | respond_early
     | respond_unread
+    | hold_unread
     | reset_unread
     | {delay_settings, pos_integer()}.
 
@@ -277,6 +279,8 @@ answer(respond_early, StreamId, _Fin, Peer) ->
     respond(StreamId, <<"early">>, Peer);
 answer(respond_unread, StreamId, _Fin, #peer{unread = Unread} = Peer) ->
     respond(StreamId, <<"early">>, Peer#peer{unread = [StreamId | Unread]});
+answer(hold_unread, StreamId, _Fin, #peer{unread = Unread} = Peer) ->
+    Peer#peer{unread = [StreamId | Unread]};
 answer(reset_unread, StreamId, _Fin, #peer{ctx = Ctx, unread = Unread} = Peer) ->
     {ok, Ctx1} = nquic_lib:reset_stream(Ctx, StreamId, ?H3_INTERNAL_ERROR),
     Peer#peer{ctx = Ctx1, unread = [StreamId | Unread]};

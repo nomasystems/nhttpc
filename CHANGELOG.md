@@ -51,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3: oneshot errors after connect match HTTP/1.1 and HTTP/2.
 - HTTP/3: a pooled request body above the peer window waits for flow
   control instead of failing.
+- HTTP/3: a oneshot request body above the peer window waits for flow
+  control instead of failing, and the source is read as the peer takes it.
+- HTTP/3: a oneshot request whose response ends before its body sends the
+  rest of the body first (RFC 9114 Section 4.1).
 - HTTP/3: an early response without STOP_SENDING reaches the caller while
   the body goes on (RFC 9114 Section 4.1.2).
 - HTTP/3: a send that QUIC refuses fails only its request.

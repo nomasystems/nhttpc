@@ -32,8 +32,23 @@
 -define(H3_BODY_SIZES, [20000, 40000, 65536, 1000000]).
 -define(H3_REPEATS, 20).
 -define(H3_CHUNK, 16384).
--define(H3_STREAM_WINDOW, 1048576).
 -define(H3_TIMEOUT_MS, 5000).
+%% Bodies at and above the stream window (1048576) of nhttp, and the limit
+%% of a listener that takes them.
+-define(H3_LARGE_SIZES, [1048576, 4194304, 16777216]).
+-define(H3_LARGE_LIMIT, 134217728).
+-define(H3_LARGE_TIMEOUT_MS, 60000).
+-define(H3_SMALL_WINDOW, 65536).
+-define(H3_HEADER_WINDOW, 100).
+-define(H3_STALL_TIMEOUT_MS, 3000).
+-define(H3_FAILING_CHUNKS, 128).
+-define(H3_LIMIT, 1048576).
+-define(H3_OVER_LIMIT, 16777216).
+-define(H3_FILE_SIZE, 67108864).
+%% The send buffer of QUIC holds 1048576 octets. The flight that waits for
+%% an ACK and a few chunks of the file come on top.
+-define(H3_MEMORY_BOUND, 4194304).
+-define(H3_REQUEST_CANCELLED, 16#010c).
 -define(PEER_WAIT_MS, 10000).
 -define(PEER_POLL_MS, 20).
 -define(FIRST_STREAM, 1).
@@ -88,10 +103,27 @@
     h3_oneshot_iodata_bodies/1,
     h3_oneshot_sized_stream_bodies/1,
     h3_oneshot_unsized_stream_bodies/1,
-    h3_oneshot_after_window_failures/1,
+    h3_oneshot_after_failures/1,
     h3_oneshot_keeps_caller_quic_messages/1,
     h3_oneshot_iterator_raise_is_body_error/1,
-    h3_oneshot_progress_raise_is_body_error/1
+    h3_oneshot_progress_raise_is_body_error/1,
+    h3_oneshot_iodata_bodies_above_the_window/1,
+    h3_oneshot_sized_stream_bodies_above_the_window/1,
+    h3_oneshot_unsized_stream_bodies_above_the_window/1,
+    h3_oneshot_body_above_the_connection_window/1,
+    h3_oneshot_headers_above_the_window/1,
+    h3_oneshot_unread_body_stops_the_source/1,
+    h3_oneshot_body_above_the_limit_gets_413/1,
+    h3_oneshot_iterator_error_resets_the_stream/1,
+    h3_oneshot_file_upload_is_bounded_in_memory/1,
+    h3_oneshot_early_response_finishes_the_body/1,
+    h3_oneshot_early_response_returns_at_the_deadline/1,
+    h3_oneshot_early_response_survives_a_close/1,
+    h3_oneshot_source_error_after_early_response/1,
+    h3_oneshot_source_throw_is_body_error/1,
+    h3_oneshot_peer_reset_fails_the_request/1,
+    h3_oneshot_response_above_the_limit/1,
+    h3_oneshot_without_a_request_timeout/1
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -155,10 +187,27 @@ groups() ->
             h3_oneshot_iodata_bodies,
             h3_oneshot_sized_stream_bodies,
             h3_oneshot_unsized_stream_bodies,
-            h3_oneshot_after_window_failures,
+            h3_oneshot_after_failures,
             h3_oneshot_keeps_caller_quic_messages,
             h3_oneshot_iterator_raise_is_body_error,
-            h3_oneshot_progress_raise_is_body_error
+            h3_oneshot_progress_raise_is_body_error,
+            h3_oneshot_iodata_bodies_above_the_window,
+            h3_oneshot_sized_stream_bodies_above_the_window,
+            h3_oneshot_unsized_stream_bodies_above_the_window,
+            h3_oneshot_body_above_the_connection_window,
+            h3_oneshot_headers_above_the_window,
+            h3_oneshot_unread_body_stops_the_source,
+            h3_oneshot_body_above_the_limit_gets_413,
+            h3_oneshot_iterator_error_resets_the_stream,
+            h3_oneshot_file_upload_is_bounded_in_memory,
+            h3_oneshot_early_response_finishes_the_body,
+            h3_oneshot_early_response_returns_at_the_deadline,
+            h3_oneshot_early_response_survives_a_close,
+            h3_oneshot_source_error_after_early_response,
+            h3_oneshot_source_throw_is_body_error,
+            h3_oneshot_peer_reset_fails_the_request,
+            h3_oneshot_response_above_the_limit,
+            h3_oneshot_without_a_request_timeout
         ]}
     ].
 
@@ -933,12 +982,7 @@ h3_iter_returns_error(Config) ->
     ?assertMatch({error, {body_error, {iterator, {invalid_stream_body, h3_boom}}}}, Result),
     ok.
 
-%%
-%% The current H3 upload path neither waits on the QUIC congestion
-%% window nor advances loss/idle timers between chunk flushes, so it is
-%% only reliable for a single-chunk body (mirrors the known-good
-%% coverage-suite case). Kept small and single-chunk; the multi-chunk
-%% H3 limitation is recorded as a follow-up, not fixed here.
+%% Progress counts the octets of the chunks that QUIC took.
 h3_progress_callback(Config) ->
     Port = ?config(server_port, Config),
     Path = priv_file(Config, "h3_progress.bin"),
@@ -983,17 +1027,16 @@ h3_oneshot_unsized_stream_bodies(Config) ->
     ok = repeat_h3_bodies(Url, fun(Body) -> {stream, chunk_iterator(Body)} end),
     assert_no_quic_timeout().
 
-%% Each body above the stream window of the peer fails. The connections
-%% of those requests leave no timer in the caller, so the next request
-%% in the same process succeeds.
-h3_oneshot_after_window_failures(Config) ->
+%% Each request fails in the middle of its upload. The connections of
+%% those requests leave no timer in the caller, so the next request in the
+%% same process succeeds.
+h3_oneshot_after_failures(Config) ->
     Url = tls_url(?config(server_port, Config), <<"/echo">>),
-    Large = rand:bytes(4000000),
     ok = lists:foreach(
         fun(_) ->
             ?assertEqual(
-                {error, {stream_error, {flow_control, {stream_window, ?H3_STREAM_WINDOW}}}},
-                h3_post(Url, Large)
+                {error, {body_error, {iterator, h3_source_failed}}},
+                h3_post(Url, {stream, failing_iterator(?H3_FAILING_CHUNKS)})
             )
         end,
         lists:seq(1, 40)
@@ -1035,6 +1078,248 @@ h3_oneshot_progress_raise_is_body_error(Config) ->
     }),
     ?assertEqual({error, {body_error, {iterator, h3_progress_boom}}}, Result).
 
+h3_oneshot_iodata_bodies_above_the_window(Config) ->
+    large_h3_bodies(upload_h3_large_iodata, Config, fun(Body) -> Body end).
+
+h3_oneshot_sized_stream_bodies_above_the_window(Config) ->
+    large_h3_bodies(upload_h3_large_sized, Config, fun(Body) ->
+        {stream, chunk_iterator(Body), #{size => byte_size(Body)}}
+    end).
+
+h3_oneshot_unsized_stream_bodies_above_the_window(Config) ->
+    large_h3_bodies(upload_h3_large_unsized, Config, fun(Body) ->
+        {stream, chunk_iterator(Body)}
+    end).
+
+%% The connection window is below the stream window, so it is the one that
+%% stops the body.
+h3_oneshot_body_above_the_connection_window(Config) ->
+    {Server, Url} = start_h3_server(upload_h3_conn_window, <<"/echo">>, Config, #{
+        quic => #{transport => #{initial_max_data => ?H3_SMALL_WINDOW}}
+    }),
+    Body = rand:bytes(1048576),
+    ?assertMatch({ok, #{status := 200, body := Body}}, h3_post(Url, Body)),
+    nhttpc_test_server:stop(Server).
+
+%% The HEADERS frame is larger than the stream window, so it goes out in
+%% parts, and the body goes out behind it.
+h3_oneshot_headers_above_the_window(Config) ->
+    {Server, Url} = start_h3_server(upload_h3_header_window, <<"/echo">>, Config, #{
+        quic => #{transport => #{initial_max_stream_data_bidi_remote => ?H3_HEADER_WINDOW}}
+    }),
+    Body = rand:bytes(1000),
+    Result = nhttpc:post(Url, Body, #{
+        headers => [{<<"x-large">>, binary:copy(<<"h">>, 2000)}],
+        versions => [http3],
+        tls => h3_tls(),
+        timeouts => #{request => ?H3_TIMEOUT_MS}
+    }),
+    ?assertMatch({ok, #{status := 200, body := Body}}, Result),
+    nhttpc_test_server:stop(Server).
+
+%% The peer reads no octet of the body. The source is called for the
+%% octets of the window and for one chunk more.
+h3_oneshot_unread_body_stops_the_source(Config) ->
+    {Peer, Url} = start_h3_peer(hold_unread, small_h3_window(), Config),
+    Calls = counters:new(1, []),
+    ?assertEqual(
+        {error, {timeout, request}},
+        h3_post(Url, {stream, counted_iterator(Calls)}, ?H3_STALL_TIMEOUT_MS)
+    ),
+    Called = counters:get(Calls, 1),
+    ct:pal("source calls behind a window of ~p octets: ~p", [?H3_SMALL_WINDOW, Called]),
+    ?assert(Called > 0),
+    ?assert(Called =< ?H3_SMALL_WINDOW div ?H3_CHUNK + 1),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+%% nhttp answers a `content-length` above `max_body_size` with a 413 and
+%% STOP_SENDING. The source stops long before its end.
+h3_oneshot_body_above_the_limit_gets_413(Config) ->
+    {Server, Url} = start_h3_server(upload_h3_limit, <<"/echo">>, Config, #{
+        max_body_size => ?H3_LIMIT
+    }),
+    Calls = counters:new(1, []),
+    Body = {stream, counted_iterator(Calls), #{size => ?H3_OVER_LIMIT}},
+    ?assertMatch({ok, #{status := 413}}, h3_post(Url, Body)),
+    ?assert(counters:get(Calls, 1) * ?H3_CHUNK < ?H3_OVER_LIMIT),
+    ?assertMatch({ok, #{status := 413}}, h3_post(Url, rand:bytes(2 * ?H3_LIMIT))),
+    nhttpc_test_server:stop(Server).
+
+h3_oneshot_iterator_error_resets_the_stream(Config) ->
+    {Peer, Url} = start_h3_peer(hold_response, #{}, Config),
+    ?assertEqual(
+        {error, {body_error, {iterator, h3_source_failed}}},
+        h3_post(Url, {stream, failing_iterator(?H3_FAILING_CHUNKS)})
+    ),
+    {request, StreamId, nofin} = h3_peer_report(Peer, request),
+    ?assertEqual(
+        {stream_reset, StreamId, ?H3_REQUEST_CANCELLED}, h3_peer_report(Peer, stream_reset)
+    ),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+%% `on_upload_progress` runs in the process that owns the connection and
+%% the source, so it measures what that process holds.
+h3_oneshot_file_upload_is_bounded_in_memory(Config) ->
+    {Server, Url} = start_h3_server(upload_h3_memory, <<"/count">>, Config, #{
+        max_body_size => ?H3_LARGE_LIMIT
+    }),
+    Path = priv_file(Config, "h3_memory.bin"),
+    ok = file:write_file(Path, binary:copy(<<"0123456789abcdef">>, ?H3_FILE_SIZE div 16)),
+    Peak = atomics:new(1, []),
+    Started = erlang:monotonic_time(millisecond),
+    Result = nhttpc:post(Url, {stream, {file, Path}}, #{
+        versions => [http3],
+        tls => h3_tls(),
+        timeouts => #{request => ?H3_LARGE_TIMEOUT_MS},
+        on_upload_progress => fun(_Sent, ?H3_FILE_SIZE) -> note_held_octets(Peak) end
+    }),
+    Elapsed = erlang:monotonic_time(millisecond) - Started,
+    ok = file:delete(Path),
+    ?assertMatch({ok, #{status := 200, body := <<"67108864">>}}, Result),
+    ct:pal("64 MiB upload: peak ~p octets, ~p ms", [atomics:get(Peak, 1), Elapsed]),
+    ?assert(atomics:get(Peak, 1) > 0),
+    ?assert(atomics:get(Peak, 1) < ?H3_MEMORY_BOUND),
+    nhttpc_test_server:stop(Server).
+
+%% RFC 9114 Section 4.1: after a complete response with no STOP_SENDING
+%% the client sends the rest of the body and ends the stream normally.
+h3_oneshot_early_response_finishes_the_body(Config) ->
+    Body = rand:bytes(4194304),
+    lists:foreach(
+        fun(RequestBody) ->
+            {Peer, Url} = start_h3_peer(respond_early, #{}, Config),
+            ?assertMatch({ok, #{status := 200, body := <<"early">>}}, h3_post(Url, RequestBody)),
+            ?assertMatch({body_end, _, 4194304}, h3_peer_report(Peer, body_end)),
+            nhttpc_h3_raw_peer:stop(Peer)
+        end,
+        [Body, {stream, chunk_iterator(Body)}]
+    ).
+
+%% A peer that answers and then reads nothing cannot hold the response
+%% past the request deadline. Each body gets its own peer, because the
+%% peer does not drop the late packets of a connection that ended.
+h3_oneshot_early_response_returns_at_the_deadline(Config) ->
+    lists:foreach(
+        fun(RequestBody) ->
+            {Peer, Url} = start_h3_peer(respond_unread, small_h3_window(), Config),
+            ?assertMatch(
+                {ok, #{status := 200, body := <<"early">>}},
+                h3_post(Url, RequestBody, ?H3_STALL_TIMEOUT_MS)
+            ),
+            nhttpc_h3_raw_peer:stop(Peer)
+        end,
+        [rand:bytes(1048576), {stream, counted_iterator(counters:new(1, []))}]
+    ).
+
+%% The peer answers, reads nothing, and closes the connection. The close
+%% ends the wait for the body, and the answer is still the response.
+h3_oneshot_early_response_survives_a_close(Config) ->
+    {Peer, Url} = start_h3_peer(respond_unread, small_h3_window(), Config),
+    Self = self(),
+    Caller = spawn_link(fun() -> Self ! {self(), h3_post(Url, rand:bytes(1048576), infinity)} end),
+    {request, _StreamId, nofin} = h3_peer_report(Peer, request),
+    ok = nhttpc_h3_raw_peer:drain(Peer),
+    receive
+        {Caller, Result} -> ?assertMatch({ok, #{status := 200, body := <<"early">>}}, Result)
+    after ?PEER_WAIT_MS -> ct:fail("the close did not end the request")
+    end,
+    nhttpc_h3_raw_peer:stop(Peer).
+
+h3_oneshot_source_error_after_early_response(Config) ->
+    {Peer, Url} = start_h3_peer(respond_early, #{}, Config),
+    ?assertEqual(
+        {error, {body_error, {iterator, h3_source_failed}}},
+        h3_post(Url, {stream, failing_iterator(?H3_FAILING_CHUNKS)})
+    ),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+h3_oneshot_source_throw_is_body_error(Config) ->
+    Url = tls_url(?config(server_port, Config), <<"/echo">>),
+    ?assertMatch(
+        {error, {body_error, {iterator, {{nocatch, h3_source_threw}, [_ | _]}}}},
+        h3_post(Url, {stream, fun() -> throw(h3_source_threw) end})
+    ).
+
+h3_oneshot_peer_reset_fails_the_request(Config) ->
+    {Peer, Url} = start_h3_peer(reset_unread, #{}, Config),
+    ?assertEqual(
+        {error, {connect_error, {http3_error, {stream_reset, h3_internal_error}}}},
+        h3_post(Url, rand:bytes(65536))
+    ),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+h3_oneshot_response_above_the_limit(Config) ->
+    Url = tls_url(?config(server_port, Config), <<"/echo">>),
+    ?assertEqual(
+        {error, {stream_error, exceeded_max_response_size}},
+        nhttpc:post(Url, rand:bytes(65536), #{
+            versions => [http3], tls => h3_tls(), max_response_size => 1024
+        })
+    ).
+
+h3_oneshot_without_a_request_timeout(Config) ->
+    Url = tls_url(?config(server_port, Config), <<"/echo">>),
+    Body = rand:bytes(65536),
+    ?assertMatch({ok, #{status := 200, body := Body}}, h3_post(Url, Body, infinity)).
+
+large_h3_bodies(ServerName, Config, ToRequestBody) ->
+    {Server, Url} = start_h3_server(ServerName, <<"/echo">>, Config, #{
+        max_body_size => ?H3_LARGE_LIMIT
+    }),
+    lists:foreach(
+        fun(Size) ->
+            Body = rand:bytes(Size),
+            {ok, #{status := 200, body := Echo}} =
+                h3_post(Url, ToRequestBody(Body), ?H3_LARGE_TIMEOUT_MS),
+            ?assertEqual({Size, erlang:md5(Body)}, {byte_size(Echo), erlang:md5(Echo)})
+        end,
+        ?H3_LARGE_SIZES
+    ),
+    nhttpc_test_server:stop(Server).
+
+start_h3_server(Name, Path, Config, Extra) ->
+    {ok, Server} = nhttp:start_link(Name, Extra#{
+        port => 0,
+        handler => nhttpc_h3_test_handler,
+        versions => [http3],
+        tls => #{certfile => ?config(certfile, Config), keyfile => ?config(keyfile, Config)}
+    }),
+    unlink(Server),
+    {ok, Port} = nhttp:get_port(Server),
+    {Server, tls_url(Port, Path)}.
+
+start_h3_peer(Mode, Transport, Config) ->
+    {ok, Peer, Port} = nhttpc_h3_raw_peer:start(
+        ?config(certfile, Config), ?config(keyfile, Config), Mode, Transport
+    ),
+    {Peer, tls_url(Port, <<"/upload">>)}.
+
+small_h3_window() ->
+    #{initial_max_stream_data_bidi_remote => ?H3_SMALL_WINDOW}.
+
+h3_peer_report(Peer, Tag) ->
+    receive
+        {nhttpc_h3_raw_peer, Peer, Report} when element(1, Report) =:= Tag -> Report
+    after ?PEER_WAIT_MS -> ct:fail("the raw peer did not report ~p", [Tag])
+    end.
+
+%% An iterator with no end that counts its calls.
+counted_iterator(Calls) ->
+    fun() ->
+        ok = counters:add(Calls, 1, 1),
+        {ok, binary:copy(<<"c">>, ?H3_CHUNK), counted_iterator(Calls)}
+    end.
+
+failing_iterator(0) ->
+    fun() -> {error, h3_source_failed} end;
+failing_iterator(Chunks) ->
+    fun() -> {ok, binary:copy(<<"f">>, ?H3_CHUNK), failing_iterator(Chunks - 1)} end.
+
+note_held_octets(Peak) ->
+    {memory, Heap} = erlang:process_info(self(), memory),
+    Held = Heap + retained_binary_octets({self(), undefined}),
+    atomics:put(Peak, 1, max(Held, atomics:get(Peak, 1))).
+
 repeat_h3_bodies(Url, ToRequestBody) ->
     lists:foreach(
         fun(Size) ->
@@ -1053,8 +1338,11 @@ repeat_h3_bodies(Url, ToRequestBody) ->
     ).
 
 h3_post(Url, Body) ->
+    h3_post(Url, Body, ?H3_TIMEOUT_MS).
+
+h3_post(Url, Body, Timeout) ->
     nhttpc:post(Url, Body, #{
-        versions => [http3], tls => h3_tls(), timeouts => #{request => ?H3_TIMEOUT_MS}
+        versions => [http3], tls => h3_tls(), timeouts => #{request => Timeout}
     }).
 
 chunk_iterator(<<Chunk:?H3_CHUNK/binary, Rest/binary>>) ->

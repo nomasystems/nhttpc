@@ -5,6 +5,7 @@
 %%%   - GET /hello - Simple greeting response
 %%%   - POST /echo - Echo request body back
 %%%   - POST /length - Echo request body back with its content-length in x-content-length
+%%%   - POST /count - The number of octets of the request body, which is not kept
 %%%   - GET /empty - Empty body response
 %%%   - GET /large - 1300-byte position-dependent body (partial-frame carry-over guard)
 %%%   - GET /many-headers - Three response headers (header-count limit guard)
@@ -40,9 +41,11 @@ init(_Args) ->
 
 -spec handle_request(nhttp_lib:request(), State) ->
     {reply, nhttp_lib:response(), State}
-    | {accept_body, {nhttp_lib:request(), [binary()]}, State}
+    | {accept_body, {nhttp_lib:request(), [binary()]} | {count, non_neg_integer()}, State}
 when
     State :: #{}.
+handle_request(#{body := streaming, path := <<"/count">>}, State) ->
+    {accept_body, {count, 0}, State};
 handle_request(#{body := streaming} = Req, State) ->
     {accept_body, {Req, []}, State};
 handle_request(#{method := get, path := <<"/hello", _/binary>>}, State) ->
@@ -137,11 +140,17 @@ handle_request(_Req, State) ->
     {reply, Resp, State}.
 
 -spec handle_request_body(
-    nhttp_handler:body_event(), {nhttp_lib:request(), [binary()]}, State
+    nhttp_handler:body_event(),
+    {nhttp_lib:request(), [binary()]} | {count, non_neg_integer()},
+    State
 ) ->
     nhttp_handler:request_result(State)
 when
     State :: #{}.
+handle_request_body({data, Chunk}, {count, Octets}, State) ->
+    {accept_body, {count, Octets + byte_size(Chunk)}, State};
+handle_request_body({fin, _Trailers}, {count, Octets}, State) ->
+    {reply, #{status => 200, headers => [], body => integer_to_binary(Octets)}, State};
 handle_request_body({data, Chunk}, {Req, Acc}, State) ->
     {accept_body, {Req, [Chunk | Acc]}, State};
 handle_request_body({fin, _Trailers}, {Req, Acc}, State) ->

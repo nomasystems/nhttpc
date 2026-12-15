@@ -51,10 +51,7 @@
 -export([
     execute_actions_flush_empty/1,
     execute_actions_flush_close_connection/1,
-    execute_actions_noflush_empty/1,
-    execute_actions_noflush_close_connection/1,
-    execute_actions_flush_close_short_circuits/1,
-    execute_actions_noflush_close_short_circuits/1
+    execute_actions_flush_close_short_circuits/1
 ]).
 
 %% process_h3_response_events tests
@@ -120,10 +117,7 @@ groups() ->
         {execute_actions, [parallel], [
             execute_actions_flush_empty,
             execute_actions_flush_close_connection,
-            execute_actions_flush_close_short_circuits,
-            execute_actions_noflush_empty,
-            execute_actions_noflush_close_connection,
-            execute_actions_noflush_close_short_circuits
+            execute_actions_flush_close_short_circuits
         ]},
         {process_h3_response_events, [parallel], [
             h3_events_empty,
@@ -412,10 +406,6 @@ execute_actions_flush_empty(_Config) ->
     Ctx = ctx_placeholder,
     ?assertEqual({ok, Ctx}, nhttpc_h3:execute_actions_flush(Ctx, [])).
 
-execute_actions_noflush_empty(_Config) ->
-    Ctx = ctx_placeholder,
-    ?assertEqual({ok, Ctx}, nhttpc_h3:execute_actions_noflush(Ctx, [])).
-
 execute_actions_flush_close_connection(_Config) ->
     %% The `{close_connection, Code, _}` action short-circuits the loop and
     %% returns `{close, Code}` without inspecting Ctx.
@@ -423,13 +413,6 @@ execute_actions_flush_close_connection(_Config) ->
     ?assertEqual(
         {close, 16#0100},
         nhttpc_h3:execute_actions_flush(ctx_placeholder, Actions)
-    ).
-
-execute_actions_noflush_close_connection(_Config) ->
-    Actions = [{close_connection, 16#0102, <<"internal">>}],
-    ?assertEqual(
-        {close, 16#0102, ctx_placeholder},
-        nhttpc_h3:execute_actions_noflush(ctx_placeholder, Actions)
     ).
 
 execute_actions_flush_close_short_circuits(_Config) ->
@@ -443,14 +426,4 @@ execute_actions_flush_close_short_circuits(_Config) ->
     ?assertEqual(
         {close, 16#0101},
         nhttpc_h3:execute_actions_flush(ctx_placeholder, Actions)
-    ).
-
-execute_actions_noflush_close_short_circuits(_Config) ->
-    Actions = [
-        {close_connection, 16#010c, <<"cancelled">>},
-        {send_fin, 0, <<"never reached">>}
-    ],
-    ?assertEqual(
-        {close, 16#010c, ctx_placeholder},
-        nhttpc_h3:execute_actions_noflush(ctx_placeholder, Actions)
     ).
