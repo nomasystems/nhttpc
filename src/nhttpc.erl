@@ -422,8 +422,9 @@ to the socket. An upload that reaches its request timeout with octets
 still held sends RST_STREAM and answers
 `{stream_error, {protocol, refused_stream}}`.
 
-`request/2` and `stream/2` take a file source and an iterator with
-`via => {pool, Ref}` and `via => {conn, Conn}` on HTTP/2. On that path:
+`request/2` takes a file source and an iterator with
+`via => {pool, Ref}` and `via => {conn, Conn}` on HTTP/2 and HTTP/3.
+`stream/2` takes them on HTTP/2. On that path:
 
 - The source runs in a process of its own, one for each request. An
   iterator that waits for messages gets them in that process.
@@ -432,17 +433,21 @@ still held sends RST_STREAM and answers
   source: the connection holds 16384 octets at most past the stream
   window, and the iterator is not called again.
 - An iterator that returns `{error, Reason}`, or that fails, resets the
-  stream with RST_STREAM and CANCEL. The answer is
+  stream: RST_STREAM and CANCEL on HTTP/2, RESET_STREAM and
+  H3_REQUEST_CANCELLED on HTTP/3. The answer is
   `{body_error, {iterator, Reason}}`.
-- The end of the stream stops the source: a response that ends before
-  the body does, `cancel/1`, the exit of the owner, and the request
-  timeout, which is then `{timeout, request}`.
+- `cancel/1`, the exit of the owner and the request timeout stop the
+  source. The request timeout gives `{timeout, request}`.
+- On HTTP/2, a response that ends before the body does stops the source.
+  On HTTP/3 the source runs to its end after such a response
+  (RFC 9114 Section 4.1.2), unless the server sends STOP_SENDING. The
+  request deadline still bounds it.
 - `stream/2` sends the response events while the source runs.
 - The request goes out one time. `retry` has no effect, and a redirect
   is not followed.
 - `on_upload_progress` is not called.
-- Another protocol returns
-  `{invalid_request, stream_body_requires_http2}`.
+- HTTP/1.1 returns `{invalid_request, stream_body_requires_http2}`.
+  `stream/2` on HTTP/3 returns `{invalid_opts, stream_requires_http2}`.
 
 `stream/2` with `via => oneshot` takes an iodata body only. A file source
 or an iterator returns

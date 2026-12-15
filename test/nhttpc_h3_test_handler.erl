@@ -4,6 +4,7 @@
 %%% Endpoints:
 %%%   - GET /hello - Simple greeting response
 %%%   - POST /echo - Echo request body back
+%%%   - POST /length - Echo request body back with its content-length in x-content-length
 %%%   - GET /empty - Empty body response
 %%%   - GET /large - 1300-byte position-dependent body (partial-frame carry-over guard)
 %%%   - GET /many-headers - Three response headers (header-count limit guard)
@@ -55,6 +56,14 @@ handle_request(#{method := post, path := <<"/echo", _/binary>>, body := Body}, S
     Resp = #{
         status => 200,
         headers => [{<<"content-type">>, <<"application/octet-stream">>}],
+        body => Body
+    },
+    {reply, Resp, State};
+handle_request(#{method := post, path := <<"/length", _/binary>>, body := Body} = Req, State) ->
+    Length = nhttp_headers:get(<<"content-length">>, maps:get(headers, Req, []), <<"none">>),
+    Resp = #{
+        status => 200,
+        headers => [{<<"x-content-length">>, Length}],
         body => Body
     },
     {reply, Resp, State};

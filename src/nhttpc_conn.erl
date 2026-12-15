@@ -135,8 +135,11 @@ timeout.
 `consume_initial`: stream credit returned on arrival, ahead of
 `nhttpc:consume/2`. `pool`: the pool to tell when the stream ends.
 `upload`: the process that runs the source of the request body.
+`collect`: the owner collects the events into one response, as
+`nhttpc:request/2` does. `nhttpc_h3_conn` takes a stream only with it.
 """.
 -type stream_opts() :: #{
+    collect => true,
     consume_initial => non_neg_integer() | infinity,
     pool => term(),
     upload => pid()

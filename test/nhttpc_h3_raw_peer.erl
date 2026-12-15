@@ -39,8 +39,8 @@ client sends. This peer can.
 %%%-----------------------------------------------------------------------------
 %%% EXPORTS
 %%%-----------------------------------------------------------------------------
--export([start/3, stop/1, drain/1]).
--export([init/4]).
+-export([start/3, start/4, stop/1, drain/1]).
+-export([init/5]).
 
 -export_type([mode/0]).
 
@@ -82,7 +82,16 @@ client sends. This peer can.
 -doc "Start a peer that reports to the caller. Returns its UDP port.".
 -spec start(file:filename(), file:filename(), mode()) -> {ok, pid(), inet:port_number()}.
 start(CertFile, KeyFile, Mode) ->
-    proc_lib:start(?MODULE, init, [self(), CertFile, KeyFile, Mode]).
+    start(CertFile, KeyFile, Mode, #{}).
+
+-doc """
+Start a peer whose listener takes `Transport` as the `transport` options
+of `nquic:listen/2`, for example a small `initial_max_stream_data_bidi_remote`.
+""".
+-spec start(file:filename(), file:filename(), mode(), map()) ->
+    {ok, pid(), inet:port_number()}.
+start(CertFile, KeyFile, Mode, Transport) ->
+    proc_lib:start(?MODULE, init, [self(), CertFile, KeyFile, Mode, Transport]).
 
 -doc "Close the current connection of the peer with CONNECTION_CLOSE(NO_ERROR).".
 -spec drain(pid()) -> ok.
@@ -103,10 +112,10 @@ stop(Peer) ->
 %%% PROCESS
 %%%-----------------------------------------------------------------------------
 -doc false.
--spec init(pid(), file:filename(), file:filename(), mode()) -> no_return().
-init(Owner, CertFile, KeyFile, Mode) ->
+-spec init(pid(), file:filename(), file:filename(), mode(), map()) -> no_return().
+init(Owner, CertFile, KeyFile, Mode, Transport) ->
     TlsOpts = #{certfile => CertFile, keyfile => KeyFile, alpn => [<<"h3">>]},
-    {ok, Listener} = nquic:listen(0, #{tls => TlsOpts}),
+    {ok, Listener} = nquic:listen(0, #{tls => TlsOpts, transport => Transport}),
     {ok, Port} = nquic_listener:get_port(Listener),
     proc_lib:init_ack({ok, self(), Port}),
     accept_loop(Listener, Owner, Mode).

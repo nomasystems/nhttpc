@@ -13,10 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3: with a TCP version also in `versions`, a failed QUIC connect
   falls back to TCP (RFC 9114 Section 3.1). A pool stays on TCP after the
   first failure.
+- HTTP/3: `nhttpc:request/2` takes a `{stream, Source}` body with
+  `via => {pool, Ref}` and `via => {conn, Conn}`.
 
 ### Changed
 
 - Require `nhttp_lib` 2.3.0, which requires `nquic` 1.3.0.
+- HTTP/3: `nhttpc:stream/2` with a `{stream, Source}` body gives
+  `{invalid_opts, stream_requires_http2}`.
 - HTTP/3 verifies certificates and uses the `tls` option. A self-signed
   server needs `cacertfile` or `verify => verify_none`.
 - With `http3` in `versions`, `tls` keys that QUIC cannot honor give
