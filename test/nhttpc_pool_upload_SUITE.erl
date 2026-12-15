@@ -3,7 +3,8 @@
 -moduledoc """
 A `{stream, Source}` request body on a pooled HTTP/2 connection and on a
 connection from `nhttpc:open/2`, for `nhttpc:request/2` and
-`nhttpc:stream/2`, against `nhttpc_h2_script_peer`.
+`nhttpc:stream/2`, against `nhttpc_h2_script_peer`. The `h3` group runs
+`nhttpc:request/2` on HTTP/3 against `nhttp` and `nhttpc_h3_raw_peer`.
 """.
 
 -include_lib("stdlib/include/assert.hrl").
@@ -80,6 +81,23 @@ connection from `nhttpc:open/2`, for `nhttpc:request/2` and
 ]).
 
 %%%-----------------------------------------------------------------------------
+%%% EXPORTS - HTTP/3
+%%%-----------------------------------------------------------------------------
+-export([
+    h3_body_above_the_limit_gets_413/1,
+    h3_connection_exit_stops_the_iterator/1,
+    h3_file_source_arrives_with_its_length/1,
+    h3_iterator_error_resets_the_stream/1,
+    h3_iterator_without_size_arrives_intact/1,
+    h3_owner_exit_stops_the_iterator/1,
+    h3_request_timeout_stops_the_iterator/1,
+    h3_response_before_the_end_keeps_sending/1,
+    h3_second_request_while_an_upload_waits/1,
+    h3_small_window_stops_the_iterator/1,
+    h3_stream_with_a_source_is_refused/1
+]).
+
+%%%-----------------------------------------------------------------------------
 %%% MACROS
 %%%-----------------------------------------------------------------------------
 -define(WAIT_MS, 5000).
@@ -98,6 +116,14 @@ connection from `nhttpc:open/2`, for `nhttpc:request/2` and
 -define(LARGE_CHUNK, 100000).
 -define(FILE_SIZE, 200000).
 -define(SECOND_REQUEST_MS, 1000).
+-define(H3_WAIT_MS, 15000).
+-define(H3_FILE_SIZE, 16777216).
+-define(H3_BODY_LIMIT, 33554432).
+-define(H3_LIMIT, 1048576).
+-define(H3_OVER_LIMIT, 2097152).
+-define(H3_EARLY_PIECES, 64).
+-define(H3_REQUEST_CANCELLED, 16#010c).
+-define(PATTERN_PERIOD, 251).
 
 %%%-----------------------------------------------------------------------------
 %%% CT CALLBACKS
@@ -107,7 +133,14 @@ suite() ->
     [{timetrap, {minutes, 3}}].
 
 all() ->
-    [{group, request}, {group, flow}, {group, stream}, {group, errors}, {group, reject}].
+    [
+        {group, request},
+        {group, flow},
+        {group, stream},
+        {group, errors},
+        {group, reject},
+        {group, h3}
+    ].
 
 groups() ->
     [
@@ -150,6 +183,19 @@ groups() ->
             invalid_body_on_a_connection_is_rejected,
             invalid_body_on_an_http1_pool_is_rejected,
             oneshot_stream_rejects_a_body_that_is_not_iodata
+        ]},
+        {h3, [], [
+            h3_file_source_arrives_with_its_length,
+            h3_iterator_without_size_arrives_intact,
+            h3_small_window_stops_the_iterator,
+            h3_second_request_while_an_upload_waits,
+            h3_iterator_error_resets_the_stream,
+            h3_body_above_the_limit_gets_413,
+            h3_owner_exit_stops_the_iterator,
+            h3_request_timeout_stops_the_iterator,
+            h3_connection_exit_stops_the_iterator,
+            h3_response_before_the_end_keeps_sending,
+            h3_stream_with_a_source_is_refused
         ]}
     ].
 
@@ -707,6 +753,212 @@ oneshot_stream_rejects_a_body_that_is_not_iodata(_Config) ->
     ).
 
 %%%-----------------------------------------------------------------------------
+%%% HTTP/3
+%%%-----------------------------------------------------------------------------
+
+h3_file_source_arrives_with_its_length(Config) ->
+    {Server, _Port, Sup} = start_h3(pu_h3_file_server, pu_h3_file, Config, #{
+        max_body_size => ?H3_BODY_LIMIT
+    }),
+    Slots = pin_slot(pu_h3_file),
+    Path = filename:join(proplists:get_value(priv_dir, Config), "upload_h3.bin"),
+    Body = pattern(?H3_FILE_SIZE),
+    ok = file:write_file(Path, Body),
+    Result = nhttpc:request(post(<<"/length">>, {stream, {file, Path}}), #{
+        via => {pool, pu_h3_file}, timeouts => #{request => ?LONG_TIMEOUT_MS}
+    }),
+    ?assertMatch({ok, #{status := 200}}, Result),
+    {ok, #{headers := Headers, body := Echo}} = Result,
+    ?assertEqual(
+        integer_to_binary(?H3_FILE_SIZE), nhttp_headers:get(<<"x-content-length">>, Headers)
+    ),
+    ?assertEqual({?H3_FILE_SIZE, erlang:md5(Body)}, {byte_size(Echo), erlang:md5(Echo)}),
+    ok = assert_only_pin(Slots),
+    stop_h3(Server, Sup).
+
+h3_iterator_without_size_arrives_intact(Config) ->
+    {Server, Port, Sup} = start_h3(pu_h3_iter_server, pu_h3_iter, Config, #{}),
+    Slots = pin_slot(pu_h3_iter),
+    Whole = pattern(?LARGE_CHUNK + 3 * ?PIECE),
+    Sizes = [1, ?PIECE - 1, ?PIECE, ?PIECE + 1, ?LARGE_CHUNK - 1],
+    Chunks = split(Whole, Sizes),
+    {ok, Connection} = nhttpc:open(#{host => <<"127.0.0.1">>, port => Port}, #{
+        versions => [http3], tls => #{cacertfile => ca_file()}
+    }),
+    lists:foreach(
+        fun(Via) ->
+            {ok, #{status := 200, headers := Headers, body := Echo}} =
+                nhttpc:request(post(<<"/length">>, {stream, chunks(Chunks)}), #{via => Via}),
+            ?assertEqual(<<"none">>, nhttp_headers:get(<<"x-content-length">>, Headers)),
+            ?assertEqual(erlang:md5(Whole), erlang:md5(Echo))
+        end,
+        [{pool, pu_h3_iter}, {conn, Connection}]
+    ),
+    ok = assert_only_pin(Slots),
+    ok = nhttpc:close(Connection),
+    stop_h3(Server, Sup).
+
+%% The peer gives each request stream ?SMALL_WINDOW octets, answers at
+%% once and never reads the body, so the window stays closed. The source
+%% runs on after the response (RFC 9114 Section 4.1.2), and the iterator
+%% is called for the octets of the window and for one chunk more.
+h3_small_window_stops_the_iterator(Config) ->
+    {Peer, Sup} = start_h3_peer(pu_h3_window, respond_unread, small_window(), Config),
+    Slots = pin_slot(pu_h3_window),
+    Calls = counters:new(1, []),
+    Owner = upload_owner(counted(Calls, binary:copy(<<$s>>, ?STALL_CHUNK)), pu_h3_window),
+    ?assertMatch({ok, #{status := 200, body := <<"early">>}}, owner_result(Owner)),
+    Stalled = settled(fun() -> counters:get(Calls, 1) end),
+    ct:pal("iterator calls behind a window of ~p octets: ~p", [?SMALL_WINDOW, Stalled]),
+    ?assert(Stalled > 0),
+    ?assert(Stalled =< ?SMALL_WINDOW div ?STALL_CHUNK + 1),
+    ?assert(h3_held(pu_h3_window) > 0),
+    {request, StreamId, nofin} = peer_report(Peer, request),
+    Owner ! stop,
+    ?assertEqual({stream_reset, StreamId, ?H3_REQUEST_CANCELLED}, peer_report(Peer, stream_reset)),
+    ok = wait_until(fun() -> h3_held(pu_h3_window) =:= 0 end),
+    ok = assert_only_pin(Slots),
+    stop_h3_peer(Peer, Sup).
+
+h3_second_request_while_an_upload_waits(Config) ->
+    {Peer, Sup} = start_h3_peer(pu_h3_second, respond_unread, small_window(), Config),
+    Calls = counters:new(1, []),
+    Owner = upload_owner(counted(Calls, binary:copy(<<$w>>, ?STALL_CHUNK)), pu_h3_second),
+    ?assertMatch({ok, #{status := 200}}, owner_result(Owner)),
+    Stalled = settled(fun() -> counters:get(Calls, 1) end),
+    ?assert(Stalled > 0),
+    Started = erlang:monotonic_time(millisecond),
+    ?assertMatch(
+        {ok, #{status := 200}},
+        nhttpc:request(get_request(<<"/after">>), #{via => {pool, pu_h3_second}})
+    ),
+    ?assert(erlang:monotonic_time(millisecond) - Started < ?SECOND_REQUEST_MS),
+    ?assertEqual(Stalled, counters:get(Calls, 1)),
+    ?assert(h3_held(pu_h3_second) > 0),
+    ?assertEqual(1, tuple_size(pool_connections(pu_h3_second))),
+    Owner ! stop,
+    ok = wait_until(fun() -> h3_held(pu_h3_second) =:= 0 end),
+    stop_h3_peer(Peer, Sup).
+
+h3_iterator_error_resets_the_stream(Config) ->
+    {Peer, Sup} = start_h3_peer(pu_h3_error, hold_response, #{}, Config),
+    Slots = pin_slot(pu_h3_error),
+    Body = {stream, chunks_then([<<"part">>], fun() -> {error, boom} end)},
+    ?assertEqual(
+        {error, {body_error, {iterator, boom}}},
+        nhttpc:request(post(<<"/manual">>, Body), #{via => {pool, pu_h3_error}})
+    ),
+    {request, StreamId, nofin} = peer_report(Peer, request),
+    ?assertEqual({stream_reset, StreamId, ?H3_REQUEST_CANCELLED}, peer_report(Peer, stream_reset)),
+    ?assertEqual(0, h3_held(pu_h3_error)),
+    ok = assert_only_pin(Slots),
+    stop_h3_peer(Peer, Sup).
+
+%% nhttp answers a `content-length` above `max_body_size` with a 413 and
+%% STOP_SENDING at HEADERS. The source stops long before its end.
+h3_body_above_the_limit_gets_413(Config) ->
+    {Server, _Port, Sup} = start_h3(pu_h3_limit_server, pu_h3_limit, Config, #{
+        max_body_size => ?H3_LIMIT
+    }),
+    Via = #{via => {pool, pu_h3_limit}},
+    Slots = pin_slot(pu_h3_limit),
+    Before = upload_processes(),
+    Calls = counters:new(1, []),
+    Body = {stream, counted(Calls, binary:copy(<<$o>>, ?PIECE)), #{size => ?H3_OVER_LIMIT}},
+    ?assertMatch({ok, #{status := 413}}, nhttpc:request(post(<<"/echo">>, Body), Via)),
+    ok = wait_until(fun() -> upload_processes() -- Before =:= [] end),
+    ok = wait_until(fun() -> h3_held(pu_h3_limit) =:= 0 end),
+    ?assert(counters:get(Calls, 1) * ?PIECE < ?H3_OVER_LIMIT),
+    ok = assert_only_pin(Slots),
+    ?assertMatch({ok, #{status := 200}}, nhttpc:request(get_request(<<"/hello">>), Via)),
+    stop_h3(Server, Sup).
+
+%% The owner exits while the iterator waits in a call, so the upload
+%% process cannot see the exit. The connection stops it.
+h3_owner_exit_stops_the_iterator(Config) ->
+    {Server, _Port, Sup} = start_h3(pu_h3_owner_server, pu_h3_owner, Config, #{}),
+    Via = #{via => {pool, pu_h3_owner}},
+    Slots = pin_slot(pu_h3_owner),
+    Test = self(),
+    Owner = spawn(fun() ->
+        nhttpc:request(
+            post(<<"/echo">>, {stream, chunks_then([<<"first">>], gate(Test, fin))}), Via
+        )
+    end),
+    FeederMRef = monitor(process, gate_reached()),
+    exit(Owner, kill),
+    ok = down(FeederMRef),
+    ok = wait_until(fun() -> h3_held(pu_h3_owner) =:= 0 end),
+    ok = assert_only_pin(Slots),
+    ?assertMatch({ok, #{status := 200}}, nhttpc:request(get_request(<<"/hello">>), Via)),
+    stop_h3(Server, Sup).
+
+h3_request_timeout_stops_the_iterator(Config) ->
+    {Server, _Port, Sup} = start_h3(pu_h3_timeout_server, pu_h3_timeout, Config, #{}),
+    Slots = pin_slot(pu_h3_timeout),
+    Test = self(),
+    {Uploader, MRef} = async(fun() ->
+        nhttpc:request(post(<<"/echo">>, {stream, gate(Test, fin)}), #{
+            via => {pool, pu_h3_timeout}, timeouts => #{request => ?SHORT_TIMEOUT_MS}
+        })
+    end),
+    FeederMRef = monitor(process, gate_reached()),
+    ?assertEqual({error, {timeout, request}}, async_result(Uploader, MRef)),
+    ok = down(FeederMRef),
+    ok = wait_until(fun() -> h3_held(pu_h3_timeout) =:= 0 end),
+    ok = assert_only_pin(Slots),
+    stop_h3(Server, Sup).
+
+h3_connection_exit_stops_the_iterator(Config) ->
+    {Server, _Port, Sup} = start_h3(pu_h3_exit_server, pu_h3_exit, Config, #{}),
+    Test = self(),
+    {Uploader, MRef} = async(fun() ->
+        nhttpc:request(post(<<"/echo">>, {stream, gate(Test, fin)}), #{via => {pool, pu_h3_exit}})
+    end),
+    FeederMRef = monitor(process, gate_reached()),
+    [{ConnPid, _Slots}] = tuple_to_list(pool_connections(pu_h3_exit)),
+    exit(ConnPid, kill),
+    ?assertEqual({error, {connect_error, closed}}, async_result(Uploader, MRef)),
+    ok = down(FeederMRef),
+    stop_h3(Server, Sup).
+
+%% RFC 9114 Section 4.1.2: a complete response with no STOP_SENDING
+%% reaches the caller at once, and the source still runs to its end.
+h3_response_before_the_end_keeps_sending(Config) ->
+    {Peer, Sup} = start_h3_peer(pu_h3_early, respond_early, #{}, Config),
+    Slots = pin_slot(pu_h3_early),
+    Body = {stream, repeat(?H3_EARLY_PIECES, binary:copy(<<$e>>, ?PIECE))},
+    ?assertMatch(
+        {ok, #{status := 200, body := <<"early">>}},
+        nhttpc:request(post(<<"/manual">>, Body), #{via => {pool, pu_h3_early}})
+    ),
+    {request, StreamId, nofin} = peer_report(Peer, request),
+    ?assertEqual(
+        {body_end, StreamId, ?H3_EARLY_PIECES * ?PIECE}, peer_report(Peer, body_end)
+    ),
+    ok = wait_until(fun() -> h3_held(pu_h3_early) =:= 0 end),
+    ok = assert_only_pin(Slots),
+    stop_h3_peer(Peer, Sup).
+
+h3_stream_with_a_source_is_refused(Config) ->
+    {Server, _Port, Sup} = start_h3(pu_h3_refuse_server, pu_h3_refuse, Config, #{}),
+    Via = #{via => {pool, pu_h3_refuse}},
+    Before = upload_processes(),
+    Calls = counters:new(1, []),
+    ?assertEqual(
+        {error, {invalid_opts, stream_requires_http2}},
+        nhttpc:stream(post(<<"/echo">>, {stream, counted(Calls, <<"x">>)}), Via)
+    ),
+    ?assertEqual(
+        {error, {invalid_opts, stream_requires_http2}},
+        nhttpc:stream(get_request(<<"/hello">>), Via)
+    ),
+    ok = wait_until(fun() -> upload_processes() -- Before =:= [] end),
+    ?assertEqual(0, counters:get(Calls, 1)),
+    ?assertMatch({ok, #{status := 200}}, nhttpc:request(get_request(<<"/hello">>), Via)),
+    stop_h3(Server, Sup).
+
+%%%-----------------------------------------------------------------------------
 %%% ITERATORS
 %%%-----------------------------------------------------------------------------
 
@@ -955,3 +1207,156 @@ heap_sampler(ConnPid, Owner, Max) ->
             undefined -> heap_sampler(ConnPid, Owner, Max)
         end
     end.
+
+%%%-----------------------------------------------------------------------------
+%%% HTTP/3 SERVER, PEER AND POOL
+%%%-----------------------------------------------------------------------------
+
+-spec start_h3(atom(), atom(), [tuple()], map()) -> {pid(), inet:port_number(), pid()}.
+start_h3(ServerName, Pool, Config, Extra) ->
+    {ok, Server} = nhttp:start_link(ServerName, Extra#{
+        port => 0,
+        versions => [http3],
+        tls => #{
+            certfile => proplists:get_value(certfile, Config),
+            keyfile => proplists:get_value(keyfile, Config)
+        },
+        handler => nhttpc_h3_test_handler
+    }),
+    unlink(Server),
+    {ok, Port} = nhttp:get_port(Server),
+    {Server, Port, start_h3_pool(Pool, Port)}.
+
+-spec start_h3_pool(atom(), inet:port_number()) -> pid().
+start_h3_pool(Pool, Port) ->
+    {ok, Sup} = nhttpc:start_link(Pool, #{
+        host => <<"127.0.0.1">>,
+        port => Port,
+        size => 1,
+        max_overflow => 0,
+        versions => [http3],
+        tls => #{cacertfile => ca_file()}
+    }),
+    unlink(Sup),
+    ok = nhttpc_pool:wait_ready(Pool, ?H3_WAIT_MS),
+    Sup.
+
+-spec stop_h3(pid(), pid()) -> ok.
+stop_h3(Server, Sup) ->
+    exit(Sup, shutdown),
+    timer:sleep(?STOP_SETTLE_MS),
+    nhttp:stop(Server).
+
+-spec start_h3_peer(atom(), nhttpc_h3_raw_peer:mode(), map(), [tuple()]) -> {pid(), pid()}.
+start_h3_peer(Pool, Mode, Transport, Config) ->
+    {ok, Peer, Port} = nhttpc_h3_raw_peer:start(
+        proplists:get_value(certfile, Config),
+        proplists:get_value(keyfile, Config),
+        Mode,
+        Transport
+    ),
+    {Peer, start_h3_pool(Pool, Port)}.
+
+-spec stop_h3_peer(pid(), pid()) -> ok.
+stop_h3_peer(Peer, Sup) ->
+    exit(Sup, shutdown),
+    timer:sleep(?STOP_SETTLE_MS),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+-doc "The next report of the raw peer whose tag is `Tag`.".
+-spec peer_report(pid(), atom()) -> tuple().
+peer_report(Peer, Tag) ->
+    receive
+        {nhttpc_h3_raw_peer, Peer, Report} when element(1, Report) =:= Tag -> Report
+    after ?WAIT_MS -> ct:fail("the raw peer did not report ~p", [Tag])
+    end.
+
+-doc "Transport options that give each request stream ?SMALL_WINDOW octets of credit.".
+-spec small_window() -> map().
+small_window() ->
+    #{initial_max_stream_data_bidi_remote => ?SMALL_WINDOW}.
+
+-doc """
+Run `nhttpc:request/2` with a source body in a process that sends the
+result to the test and lives on until `stop`, so the source can run
+after the response.
+""".
+-spec upload_owner(nhttpc:iterator(), atom()) -> pid().
+upload_owner(Iterator, Pool) ->
+    Test = self(),
+    spawn(fun() ->
+        Result = nhttpc:request(post(<<"/manual">>, {stream, Iterator}), #{via => {pool, Pool}}),
+        Test ! {upload_result, self(), Result},
+        receive
+            stop -> ok
+        end
+    end).
+
+-spec owner_result(pid()) -> term().
+owner_result(Owner) ->
+    receive
+        {upload_result, Owner, Result} -> Result
+    after ?WAIT_MS -> ct:fail("the request never returned")
+    end.
+
+-doc "The streams of the one connection of the pool that hold frames or a body.".
+-spec h3_held(atom()) -> non_neg_integer().
+h3_held(Pool) ->
+    [{ConnPid, _Slots}] = tuple_to_list(pool_connections(Pool)),
+    #{state := {_Phase, #{held_sends := Held}}} =
+        nhttpc_h3_conn:format_status(#{state => sys:get_state(ConnPid)}),
+    Held.
+
+-doc "The live upload processes of the node.".
+-spec upload_processes() -> [pid()].
+upload_processes() ->
+    [P || P <- processes(), proc_lib:translate_initial_call(P) =:= {nhttpc_upload, init, 3}].
+
+-doc """
+Hold one stream slot of the connection of `Pool` for the test. A slot
+released twice then shows as a live count under one, and not as an
+underflow that the count resets to zero.
+""".
+-spec pin_slot(atom()) -> nhttpc_stream_slots:slots().
+pin_slot(Pool) ->
+    [{_ConnPid, Slots}] = tuple_to_list(pool_connections(Pool)),
+    ok = nhttpc_stream_slots:reserve(Slots),
+    Slots.
+
+-doc "The live count settles at the slot that `pin_slot/1` holds, which then goes back.".
+-spec assert_only_pin(nhttpc_stream_slots:slots()) -> ok.
+assert_only_pin(Slots) ->
+    ?assertEqual(1, settled(fun() -> nhttpc_stream_slots:live(Slots) end)),
+    nhttpc_stream_slots:release(Slots).
+
+-doc "The value of `Read` once two reads ?QUIET_MS apart agree and it is above zero.".
+-spec settled(fun(() -> non_neg_integer())) -> non_neg_integer().
+settled(Read) ->
+    ok = wait_until(fun() -> Read() > 0 end),
+    settled(Read, Read()).
+
+-spec settled(fun(() -> non_neg_integer()), non_neg_integer()) -> non_neg_integer().
+settled(Read, Last) ->
+    timer:sleep(?QUIET_MS),
+    case Read() of
+        Last -> Last;
+        Next -> settled(Read, Next)
+    end.
+
+-spec ca_file() -> file:filename().
+ca_file() ->
+    filename:join([code:lib_dir(nhttpc), "test", "conf", "ca.pem"]).
+
+-doc "A body whose period of 251 octets does not divide the DATA frame payload.".
+-spec pattern(non_neg_integer()) -> binary().
+pattern(Size) ->
+    Period = <<<<I>> || I <- lists:seq(0, ?PATTERN_PERIOD - 1)>>,
+    binary:part(binary:copy(Period, Size div ?PATTERN_PERIOD + 1), 0, Size).
+
+-doc "`Whole` cut at the sizes of the list, and the rest as the last chunk.".
+-spec split(binary(), [pos_integer()]) -> [binary()].
+split(Rest, []) ->
+    [Rest];
+split(Whole, [Size | Sizes]) ->
+    <<Chunk:Size/binary, Rest/binary>> = Whole,
+    [Chunk | split(Rest, Sizes)].

@@ -128,7 +128,8 @@
     h3_request_timeout_stops_response_stream/1,
     h3_reserved_uni_stream_is_stopped/1,
     h3_server_bidi_stream_closes_connection/1,
-    h3_stop_sending_keeps_response/1
+    h3_stop_sending_keeps_response/1,
+    h3_cancel_stops_the_upload/1
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -255,7 +256,8 @@ groups() ->
             h3_request_timeout_stops_response_stream,
             h3_reserved_uni_stream_is_stopped,
             h3_server_bidi_stream_closes_connection,
-            h3_stop_sending_keeps_response
+            h3_stop_sending_keeps_response,
+            h3_cancel_stops_the_upload
         ]},
         {above_window, [sequence], [
             h3_pool_body_above_window,
@@ -565,7 +567,8 @@ h3_invalid_body_is_rejected(Config) ->
         {not_a_body, #{}, {invalid_request, invalid_body}},
         {[<<"improper">> | tail], #{}, {invalid_request, invalid_body}},
         {{stream, fun() -> fin end}, #{}, {invalid_request, invalid_body}},
-        {<<>>, #{stream => #{upload => self()}}, {invalid_request, stream_body_requires_http2}}
+        {<<>>, #{stream => #{upload => self()}}, {invalid_opts, stream_requires_http2}},
+        {<<>>, #{stream => #{collect => true}}, {invalid_opts, stream_requires_http2}}
     ],
     lists:foreach(
         fun({Body, SendOpts, Reason}) ->
@@ -1637,6 +1640,38 @@ h3_stop_sending_keeps_response(Config) ->
     after 5000 -> ct:fail("no response on the same connection")
     end,
     ?assert(is_process_alive(ConnPid)),
+    nhttpc_h3_conn:stop(ConnPid),
+    nhttpc_h3_raw_peer:stop(Peer).
+
+%% A stream with a source body runs in stream mode. A cancel stops the
+%% upload process while its iterator waits in a call, and resets the stream.
+h3_cancel_stops_the_upload(Config) ->
+    {Peer, Port} = start_raw_peer(hold_response, Config),
+    {ok, ConnPid} = start_ready_conn(Port),
+    Test = self(),
+    Gate = fun() ->
+        Test ! {gate, self()},
+        receive
+            go -> fin
+        end
+    end,
+    Req = #{method => post, path => <<"/upload">>, headers => [], body => {stream, Gate}},
+    SendOpts = #{stream => #{collect => true, consume_initial => infinity}},
+    {ok, Handle} = nhttpc_request:open_shared_stream({conn, ConnPid}, Req, 5000, SendOpts),
+    Feeder =
+        receive
+            {gate, Pid} -> Pid
+        after 5000 -> ct:fail("the iterator never ran")
+        end,
+    FeederMRef = monitor(process, Feeder),
+    {request, StreamId, nofin} = await_report(Peer, request),
+    ok = nhttpc:cancel(Handle),
+    receive
+        {'DOWN', FeederMRef, process, Feeder, _} -> ok
+    after 5000 -> ct:fail("the cancel did not stop the upload process")
+    end,
+    ?assertEqual({stream_reset, StreamId, 16#010c}, await_report(Peer, stream_reset)),
+    ?assertEqual(0, held_sends(ConnPid)),
     nhttpc_h3_conn:stop(ConnPid),
     nhttpc_h3_raw_peer:stop(Peer).
 

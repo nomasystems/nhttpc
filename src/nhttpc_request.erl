@@ -967,7 +967,7 @@ do_conn_request(Req, Conn, Opts) ->
     end.
 
 -doc """
-Open one stream on a shared HTTP/2 connection. A `{stream, Source}`
+Open one stream on a shared HTTP/2 or HTTP/3 connection. A `{stream, Source}`
 body gets its upload process here, and a stream that does not open
 stops that process.
 """.
@@ -989,8 +989,8 @@ dispatch_stream({conn, ConnPid}, Req, Timeout, SendOpts) ->
     nhttpc_conn:open_stream(ConnPid, Req, SendOpts, Timeout).
 
 -doc """
-Send a request with a `{stream, Source}` body on a shared HTTP/2
-connection and collect the response. The request runs as a stream with
+Send a request with a `{stream, Source}` body on a shared HTTP/2 or
+HTTP/3 connection and collect the response. The request runs as a stream with
 the caller as its owner, because a stream opens before its source
 starts: a stream that the connection refuses goes to another connection
 with a source that did not run.
@@ -1002,7 +1002,7 @@ request_on_stream(Via, Req, Timeout, MaxResponseSize) ->
     SendOpts = #{
         max_response_size => MaxResponseSize,
         request_deadline => Deadline,
-        stream => #{consume_initial => infinity}
+        stream => #{consume_initial => infinity, collect => true}
     },
     maybe
         {ok, Handle} ?= open_shared_stream(Via, Req, Timeout, SendOpts),

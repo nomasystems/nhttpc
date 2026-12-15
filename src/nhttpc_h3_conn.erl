@@ -13,6 +13,22 @@ Performance characteristics:
 - Opportunistic request batching via mailbox drain
 - Single timer-scheduling flush per batch
 - Socket select-based async recv (completion I/O)
+
+## Request body from a source
+
+A send whose stream options carry `collect` and `upload` comes from
+`nhttpc:request/2` with a `{stream, Source}` body. It runs in the stream
+mode of `nhttpc_conn:open_stream/4`: the process answers
+`nhttpc_stream_opened`, sends each part of the response to the owner as
+`{nhttpc, Handle, Event}`, and `nhttpc_stream_guard` covers an exit of
+this process. Every other stream mode is refused.
+
+The process asks the upload process (`nhttpc_upload`) for one piece of
+16384 octets at most when QUIC took every octet of the stream, so the
+stream window of the peer stops the source. A response that ends before
+the body does not stop the source (RFC 9114 Section 4.1.2). The source
+stops at its end, at STOP_SENDING, at the request deadline, at a cancel
+and at the exit of the owner, which this process monitors.
 """.
 
 -include("nhttpc.hrl").
@@ -85,26 +101,41 @@ Performance characteristics:
 -define(GRO_ACTIVATION_BYTES, 600).
 -define(QPACK_MAX_TABLE_CAPACITY, 4096).
 -define(QPACK_BLOCKED_STREAMS, 16).
+-define(UPLOAD_PIECE, 16384).
 
 -record(request_st, {
     stream_ref :: reference(),
     caller_pid :: pid(),
     request :: nhttp_lib:request(),
-    deadline :: integer() | undefined,
+    deadline :: integer() | infinity | undefined,
     stream_id :: nhttp_lib:stream_id() | undefined,
     response :: nhttp_lib:response() | undefined,
     body_acc = [] :: [binary()],
     body_size = 0 :: non_neg_integer(),
     max_response_size = ?DEFAULT_MAX_RESPONSE_SIZE :: pos_integer() | infinity,
     max_header_size = ?DEFAULT_MAX_HEADER_SIZE :: pos_integer() | infinity,
-    max_headers_count = ?DEFAULT_MAX_HEADERS_COUNT :: pos_integer() | infinity
+    max_headers_count = ?DEFAULT_MAX_HEADERS_COUNT :: pos_integer() | infinity,
+    stream_mode = false :: boolean()
+}).
+
+-record(upload, {
+    feeder :: pid(),
+    mref :: reference(),
+    demanded = false :: boolean()
 }).
 
 -record(held, {
     frames = [] :: [{iodata(), nhttp_h3:fin()}],
     body = none :: none | binary(),
     deadline = infinity :: integer() | infinity,
-    slot = false :: boolean()
+    slot = false :: boolean(),
+    upload = none :: none | #upload{}
+}).
+
+-record(shared, {
+    alias :: reference(),
+    owner_mref :: reference(),
+    pool :: {pool, term()} | undefined
 }).
 
 -record(h3_data, {
@@ -135,7 +166,10 @@ Performance characteristics:
     gro_capable = false :: boolean(),
     gro_enabled = false :: boolean(),
     settings_received = false :: boolean(),
-    held = #{} :: #{nhttp_lib:stream_id() => #held{}}
+    held = #{} :: #{nhttp_lib:stream_id() => #held{}},
+    shared = #{} :: #{nhttp_lib:stream_id() => #shared{}},
+    watches = #{} :: #{reference() => {owner | feeder, nhttp_lib:stream_id()}},
+    stream_guard = undefined :: {pid(), reference()} | undefined
 }).
 
 %%%-----------------------------------------------------------------------------
@@ -547,6 +581,10 @@ ready_loop(#h3_data{parent = Parent, socket = Socket} = Data) ->
             Batch = drain_sends([{StreamRef, Request, CallerPid, Opts}], ?MAX_H3_BATCH),
             Data1 = process_h3_batch(Batch, Data),
             ready_loop(Data1);
+        {'$nhttpc_upload', MRef, Piece} ->
+            ready_loop(flush_ctx_after_batch(handle_upload(MRef, Piece, Data)));
+        {'DOWN', MRef, process, _Pid, Reason} ->
+            ready_loop(flush_ctx_after_batch(handle_down(MRef, Reason, Data)));
         {'$socket', Socket, select, _SelectInfo} ->
             handle_socket_ready(Data, ready);
         {'$socket', Socket, abort, _Info} ->
@@ -617,6 +655,12 @@ draining_loop(#h3_data{parent = Parent, socket = Socket} = Data) ->
             {error, Reason} = nhttp_error:pool_draining(),
             ok = reject_send(StreamRef, CallerPid, Reason, Data),
             draining_loop(Data);
+        {'$nhttpc_upload', MRef, Piece} ->
+            maybe_state_transition_draining(
+                flush_ctx_after_batch(handle_upload(MRef, Piece, Data))
+            );
+        {'DOWN', MRef, process, _Pid, Reason} ->
+            maybe_state_transition_draining(flush_ctx_after_batch(handle_down(MRef, Reason, Data)));
         {'$socket', Socket, select, _SelectInfo} ->
             handle_socket_ready(Data, draining);
         {'$socket', Socket, abort, _Info} ->
@@ -686,13 +730,14 @@ encode_h3_request_noflush(StreamRef, Request, CallerPid, Opts, Data) ->
     end.
 
 -doc """
-Why this connection does not take a send, or `none`. It takes no stream
-mode, no body from a source, and no body that is not iodata.
+Why this connection does not take a send, or `none`. It takes a stream
+only for a body from a source that `nhttpc:request/2` collects, and no
+body that is not iodata.
 """.
 -spec send_refusal(nhttp_lib:request(), nhttpc_conn:send_opts()) ->
     none | {invalid_opts | invalid_request, atom()}.
-send_refusal(_Request, #{stream := #{upload := _}}) ->
-    {invalid_request, stream_body_requires_http2};
+send_refusal(_Request, #{stream := #{collect := true, upload := _}}) ->
+    none;
 send_refusal(_Request, #{stream := _}) ->
     {invalid_opts, stream_requires_http2};
 send_refusal(Request, _Opts) ->
@@ -724,9 +769,10 @@ open_h3_request_noflush(
         {ok, StreamId, Ctx1} ->
             Headers = nhttpc_h3:request_to_h3_headers(Request, Scheme, Authority),
             Body = iolist_to_binary(maps:get(body, Request, <<>>)),
-            case nhttp_h3:send_headers(H3Conn, StreamId, Headers, headers_fin(Body)) of
+            Feeder = feeder(Opts),
+            case nhttp_h3:send_headers(H3Conn, StreamId, Headers, headers_fin(Body, Feeder)) of
                 {ok, H3Conn1, HdrActions} ->
-                    Deadline = erlang:monotonic_time(millisecond) + RequestTimeout,
+                    Deadline = request_deadline(Opts, RequestTimeout),
                     ReqSt = make_request_st(
                         StreamRef, CallerPid, Request, StreamId, Deadline, Opts
                     ),
@@ -736,8 +782,9 @@ open_h3_request_noflush(
                         requests = Requests#{StreamRef => ReqSt},
                         stream_index = StreamIndex#{StreamId => StreamRef}
                     },
-                    Data2 = send_body(StreamId, Body, Deadline, send_actions(HdrActions, Data1)),
-                    {ok, start_request_timeout_checker(Data2)};
+                    Data2 = open_shared(StreamId, ReqSt, Feeder, Opts, Data1),
+                    Data3 = send_body(StreamId, Body, Deadline, send_actions(HdrActions, Data2)),
+                    {ok, start_request_timeout_checker(Data3)};
                 {error, Reason} ->
                     ok = reject_send(StreamRef, CallerPid, {http3_error, Reason}, Data),
                     {error, Reason, Data#h3_data{ctx = Ctx1}}
@@ -747,9 +794,23 @@ open_h3_request_noflush(
             {error, Reason, Data}
     end.
 
--spec headers_fin(binary()) -> nhttp_h3:fin().
-headers_fin(<<>>) -> fin;
-headers_fin(_Body) -> nofin.
+-spec headers_fin(binary(), pid() | none) -> nhttp_h3:fin().
+headers_fin(<<>>, none) -> fin;
+headers_fin(_Body, _Feeder) -> nofin.
+
+-spec feeder(nhttpc_conn:send_opts()) -> pid() | none.
+feeder(#{stream := #{upload := Feeder}}) -> Feeder;
+feeder(_Opts) -> none.
+
+-doc """
+The deadline of a request: the `request_deadline` of the send, which
+can be `infinity`, or the `request_timeout` of the connection from now.
+""".
+-spec request_deadline(nhttpc_conn:send_opts(), timeout()) -> integer() | infinity.
+request_deadline(#{request_deadline := Deadline}, _RequestTimeout) ->
+    Deadline;
+request_deadline(_Opts, RequestTimeout) ->
+    erlang:monotonic_time(millisecond) + RequestTimeout.
 
 -spec flush_ctx_after_batch(#h3_data{}) -> #h3_data{}.
 flush_ctx_after_batch(#h3_data{ctx = Ctx} = Data) ->
@@ -800,7 +861,7 @@ hold_frame(StreamId, Frame, #h3_data{held = Held} = Data) ->
 Give the body of a request to its stream. The body is cut into DATA
 frames as QUIC takes them, so the stream holds the body once.
 """.
--spec send_body(nhttp_lib:stream_id(), binary(), integer(), #h3_data{}) -> #h3_data{}.
+-spec send_body(nhttp_lib:stream_id(), binary(), integer() | infinity, #h3_data{}) -> #h3_data{}.
 send_body(_StreamId, <<>>, _Deadline, Data) ->
     Data;
 send_body(StreamId, Body, Deadline, #h3_data{held = Held} = Data) ->
@@ -811,7 +872,8 @@ send_body(StreamId, Body, Deadline, #h3_data{held = Held} = Data) ->
 Offer the held frames of a stream in order, then the frames cut from its
 body, until QUIC takes less than a whole frame. nquic then marks the
 stream, and `{stream_writable, StreamId}` resumes it. A stream that
-holds nothing leaves the map.
+holds nothing leaves the map, unless its body comes from a source: that
+stream asks the upload process for its next piece, one piece at a time.
 """.
 -spec pump(nhttp_lib:stream_id(), #held{}, #h3_data{}) -> #h3_data{}.
 pump(StreamId, #held{frames = [{Frame, Fin} | Frames]} = Box, #h3_data{ctx = Ctx} = Data) ->
@@ -827,10 +889,17 @@ pump(StreamId, #held{frames = [{Frame, Fin} | Frames]} = Box, #h3_data{ctx = Ctx
                 ctx = Ctx1
             })
     end;
-pump(StreamId, #held{frames = [], body = none}, Data) ->
+pump(StreamId, #held{frames = [], body = none, upload = none}, Data) ->
     drop_held(StreamId, Data);
-pump(StreamId, #held{frames = [], body = Body} = Box, #h3_data{h3_conn = H3Conn} = Data) ->
-    case nhttpc_h3:next_body_frame(H3Conn, StreamId, Body) of
+pump(StreamId, #held{frames = [], body = none, upload = #upload{demanded = true}} = Box, Data) ->
+    store_held(StreamId, Box, Data);
+pump(StreamId, #held{frames = [], body = none, upload = #upload{} = Upload} = Box, Data) ->
+    #upload{feeder = Feeder, mref = MRef} = Upload,
+    ok = nhttpc_upload:demand(Feeder, MRef, ?UPLOAD_PIECE),
+    store_held(StreamId, Box#held{upload = Upload#upload{demanded = true}}, Data);
+pump(StreamId, #held{frames = [], body = Body, upload = Upload} = Box, Data) ->
+    #h3_data{h3_conn = H3Conn} = Data,
+    case nhttpc_h3:next_body_frame(H3Conn, StreamId, Body, last_body_fin(Upload)) of
         {ok, H3Conn1, Actions, Rest} ->
             Box1 = Box#held{frames = action_frames(Actions), body = body_rest(Rest)},
             pump(StreamId, Box1, Data#h3_data{h3_conn = H3Conn1});
@@ -847,6 +916,11 @@ action_frames([{send_fin, _StreamId, Frame} | Rest]) -> [{Frame, fin} | action_f
 body_rest(<<>>) -> none;
 body_rest(Rest) -> Rest.
 
+-doc "The last frame of a whole body ends the stream. A piece of a source does not.".
+-spec last_body_fin(none | #upload{}) -> nhttp_h3:fin().
+last_body_fin(none) -> fin;
+last_body_fin(#upload{}) -> nofin.
+
 -doc """
 Reset the send side of a stream that the peer reset while body octets
 wait. The request failed, so the rest of the body has no reader.
@@ -862,27 +936,34 @@ store_held(StreamId, Box, #h3_data{held = Held} = Data) ->
     Data#h3_data{held = Held#{StreamId => Box}}.
 
 -doc """
-Forget what a stream holds. A stream whose response ended before its body
-holds the stream slot of its request, and gives it back here. Its
-request checked in already, so the pool hears of the slot from here.
+Forget what a stream holds, and stop the upload process of its body. A
+stream whose response ended before its body holds the stream slot of its
+request, and gives it back here. Its request checked in already, so the
+pool hears of the slot from here.
 """.
 -spec drop_held(nhttp_lib:stream_id(), #h3_data{}) -> #h3_data{}.
 drop_held(StreamId, #h3_data{held = Held} = Data) ->
     case maps:take(StreamId, Held) of
-        {#held{slot = true}, Rest} ->
-            ok = release_stream_slot(Data),
-            ok = notify_pool_released(Data),
-            Data#h3_data{held = Rest};
-        {#held{slot = false}, Rest} ->
-            Data#h3_data{held = Rest};
+        {#held{slot = Slot, upload = Upload}, Rest} ->
+            Data1 = stop_upload(Upload, Data#h3_data{held = Rest}),
+            ok = release_held_slot(Slot, Data1),
+            close_shared(StreamId, Data1);
         error ->
             Data
     end.
 
+-spec release_held_slot(boolean(), #h3_data{}) -> ok.
+release_held_slot(true, Data) ->
+    ok = release_stream_slot(Data),
+    notify_pool_released(Data);
+release_held_slot(false, _Data) ->
+    ok.
+
 -doc """
-End a stream whose send failed for a reason other than flow control. A
-request stream fails only its own request. A uni stream of the client
-carries the control or a QPACK stream, so the connection cannot go on.
+End a stream whose send failed for a reason other than flow control, or
+whose source failed. A request stream fails only its own request. A uni
+stream of the client carries the control or a QPACK stream, so the
+connection cannot go on.
 """.
 -spec fail_send(nhttp_lib:stream_id(), {error, nhttpc_error:any_reason()}, #h3_data{}) ->
     #h3_data{}.
@@ -918,8 +999,222 @@ expire_held(Now, #h3_data{held = Held} = Data) ->
 has_held_body(Iter) ->
     case maps:next(Iter) of
         none -> false;
+        {_StreamId, #held{upload = #upload{}}, _Next} -> true;
         {_StreamId, #held{deadline = infinity}, Next} -> has_held_body(Next);
         {_StreamId, #held{}, _Next} -> true
+    end.
+
+%%%-----------------------------------------------------------------------------
+%% REQUEST BODY FROM A SOURCE
+%%%-----------------------------------------------------------------------------
+-doc """
+Start the stream mode of a request whose body comes from a source: tell
+the owner that the stream is open, register the stream with the guard,
+monitor the owner and the upload process, and give the stream a box
+that asks for the first piece once the HEADERS frame is out.
+""".
+-spec open_shared(
+    nhttp_lib:stream_id(), #request_st{}, pid() | none, nhttpc_conn:send_opts(), #h3_data{}
+) -> #h3_data{}.
+open_shared(_StreamId, _ReqSt, none, _Opts, Data) ->
+    Data;
+open_shared(StreamId, ReqSt, Feeder, #{stream := StreamOpts}, Data) ->
+    #request_st{stream_ref = Alias, caller_pid = Owner, deadline = Deadline} = ReqSt,
+    #h3_data{self = Self, shared = Shared, watches = Watches} = Data1 = ensure_stream_guard(Data),
+    ok = nhttpc_stream_guard:opened(guard_pid(Data1), stream_handle(Alias, Self), Alias, Feeder),
+    Owner ! {nhttpc_stream_opened, Self, Alias},
+    OwnerMRef = erlang:monitor(process, Owner),
+    FeederMRef = erlang:monitor(process, Feeder),
+    Stream = #shared{alias = Alias, owner_mref = OwnerMRef, pool = stream_pool(StreamOpts)},
+    Box = #held{deadline = Deadline, upload = #upload{feeder = Feeder, mref = FeederMRef}},
+    store_held(StreamId, Box, Data1#h3_data{
+        shared = Shared#{StreamId => Stream},
+        watches = Watches#{OwnerMRef => {owner, StreamId}, FeederMRef => {feeder, StreamId}}
+    }).
+
+-spec stream_pool(nhttpc_conn:stream_opts()) -> {pool, term()} | undefined.
+stream_pool(#{pool := PoolRef}) -> {pool, PoolRef};
+stream_pool(_StreamOpts) -> undefined.
+
+-doc """
+Take one answer of an upload process. The monitor of that process names
+its demand, so an answer for a stream that ended finds no watch.
+""".
+-spec handle_upload(reference(), nhttpc_upload:piece(), #h3_data{}) -> #h3_data{}.
+handle_upload(MRef, Piece, #h3_data{watches = Watches, held = Held} = Data) ->
+    case Watches of
+        #{MRef := {feeder, StreamId}} ->
+            #{StreamId := #held{upload = #upload{} = Upload} = Box} = Held,
+            take_piece(Piece, StreamId, Box#held{upload = Upload#upload{demanded = false}}, Data);
+        #{} ->
+            Data
+    end.
+
+-doc """
+Send a piece behind what the stream holds. `fin` ends the body with an
+empty DATA frame that carries FIN, and the upload process exits by
+itself.
+""".
+-spec take_piece(nhttpc_upload:piece(), nhttp_lib:stream_id(), #held{}, #h3_data{}) ->
+    #h3_data{}.
+take_piece({data, Octets}, StreamId, Box, Data) ->
+    pump(StreamId, Box#held{body = Octets}, Data);
+take_piece(fin, StreamId, #held{upload = Upload} = Box, Data) ->
+    pump(StreamId, Box#held{body = <<>>, upload = none}, unwatch_upload(Upload, Data));
+take_piece({error, Reason}, StreamId, _Box, Data) ->
+    fail_send(StreamId, nhttp_error:upload_error(Reason), Data).
+
+-doc """
+A monitor of this process fired. The upload process fails its stream
+when it exits before the end of the body. The owner of a stream that
+exits cancels the stream. A guard that exits is started again.
+""".
+-spec handle_down(reference(), term(), #h3_data{}) -> #h3_data{}.
+handle_down(MRef, Reason, #h3_data{watches = Watches} = Data) ->
+    case Watches of
+        #{MRef := {feeder, StreamId}} ->
+            fail_send(StreamId, nhttp_error:upload_error(Reason), Data);
+        #{MRef := {owner, StreamId}} ->
+            owner_gone(StreamId, Data);
+        #{} ->
+            handle_stream_guard_down(MRef, Data)
+    end.
+
+-doc """
+Cancel the stream of an owner that exited. An open request is reset in
+both directions. A body that still sends after its response is reset.
+""".
+-spec owner_gone(nhttp_lib:stream_id(), #h3_data{}) -> #h3_data{}.
+owner_gone(StreamId, Data) ->
+    case find_request_by_stream(StreamId, Data) of
+        {ok, Ref, _ReqSt} -> complete_request(Ref, StreamId, reset_request_stream(StreamId, Data));
+        error -> stop_held_body(StreamId, Data)
+    end.
+
+-spec stop_upload(none | #upload{}, #h3_data{}) -> #h3_data{}.
+stop_upload(none, Data) ->
+    Data;
+stop_upload(#upload{feeder = Feeder} = Upload, Data) ->
+    ok = nhttpc_upload:stop(Feeder),
+    unwatch_upload(Upload, Data).
+
+-spec unwatch_upload(#upload{}, #h3_data{}) -> #h3_data{}.
+unwatch_upload(#upload{mref = MRef}, #h3_data{watches = Watches} = Data) ->
+    true = erlang:demonitor(MRef, [flush]),
+    Data#h3_data{watches = maps:remove(MRef, Watches)}.
+
+-doc """
+The request of a stream in stream mode ended: the owner got its last
+event. The pool hears of the checkin here, one time for each stream.
+""".
+-spec end_shared_request(nhttp_lib:stream_id(), #h3_data{}) -> #h3_data{}.
+end_shared_request(StreamId, #h3_data{shared = Shared, self = Self} = Data) ->
+    case Shared of
+        #{StreamId := #shared{pool = Pool}} ->
+            ok = pool_checkin(Pool, Self),
+            close_shared(StreamId, Data);
+        #{} ->
+            Data
+    end.
+
+-doc """
+Forget a stream in stream mode when its request ended and its stream
+holds nothing more to send. The guard and the monitor of the owner
+cover the stream until then.
+""".
+-spec close_shared(nhttp_lib:stream_id(), #h3_data{}) -> #h3_data{}.
+close_shared(StreamId, #h3_data{stream_index = Index, held = Held} = Data) when
+    is_map_key(StreamId, Index); is_map_key(StreamId, Held)
+->
+    Data;
+close_shared(StreamId, #h3_data{shared = Shared, watches = Watches, self = Self} = Data) ->
+    case maps:take(StreamId, Shared) of
+        {#shared{alias = Alias, owner_mref = OwnerMRef}, Rest} ->
+            ok = nhttpc_stream_guard:closed(guard_pid(Data), stream_handle(Alias, Self)),
+            true = erlang:demonitor(OwnerMRef, [flush]),
+            Data#h3_data{shared = Rest, watches = maps:remove(OwnerMRef, Watches)};
+        error ->
+            Data
+    end.
+
+-spec pool_checkin({pool, term()} | undefined, pid()) -> ok.
+pool_checkin(undefined, _Self) ->
+    ok;
+pool_checkin({pool, PoolRef}, Self) ->
+    nhttpc_pool:checkin_fast(PoolRef, Self).
+
+-spec stream_handle(reference(), pid()) -> nhttpc:handle().
+stream_handle(Alias, Self) ->
+    nhttpc_handle:new_shared(Self, Alias, stream).
+
+-spec stream_data(#request_st{}, binary(), pid()) -> ok.
+stream_data(_ReqSt, <<>>, _Self) ->
+    ok;
+stream_data(ReqSt, Chunk, Self) ->
+    stream_event(ReqSt, {data, Chunk, more}, Self).
+
+-spec stream_event(#request_st{}, nhttpc:event(), pid()) -> ok.
+stream_event(#request_st{stream_ref = Alias, caller_pid = Owner}, Event, Self) ->
+    Owner ! {nhttpc, stream_handle(Alias, Self), Event},
+    ok.
+
+-doc """
+Send the last event of a stream through the alias of its owner. The
+alias takes one message, so the owner gets one last event when this
+process and the guard both send one.
+""".
+-spec last_stream_event(#request_st{}, nhttpc:event(), pid()) -> ok.
+last_stream_event(#request_st{stream_ref = Alias}, Event, Self) ->
+    Alias ! {nhttpc, stream_handle(Alias, Self), Event},
+    ok.
+
+-spec end_stream_on_fin(
+    nhttp_h3:fin(), reference(), nhttp_lib:stream_id(), #request_st{}, #h3_data{}
+) -> #h3_data{}.
+end_stream_on_fin(fin, Ref, StreamId, ReqSt, #h3_data{self = Self} = Data) ->
+    ok = last_stream_event(ReqSt, {done, normal}, Self),
+    complete_request(Ref, StreamId, Data);
+end_stream_on_fin(nofin, Ref, _StreamId, ReqSt, Data) ->
+    update_request(Ref, ReqSt, Data).
+
+-spec ensure_stream_guard(#h3_data{}) -> #h3_data{}.
+ensure_stream_guard(#h3_data{stream_guard = undefined, self = Self} = Data) ->
+    {ok, Guard} = nhttpc_stream_guard:start(Self),
+    Data#h3_data{stream_guard = {Guard, erlang:monitor(process, Guard)}};
+ensure_stream_guard(Data) ->
+    Data.
+
+-spec guard_pid(#h3_data{}) -> pid().
+guard_pid(#h3_data{stream_guard = {Guard, _MRef}}) ->
+    Guard.
+
+-doc """
+Start a new guard when the guard exits, and register with it each
+stream in stream mode, with the upload process that still runs for it.
+""".
+-spec handle_stream_guard_down(reference(), #h3_data{}) -> #h3_data{}.
+handle_stream_guard_down(MRef, #h3_data{stream_guard = {_Guard, MRef}} = Data) ->
+    #h3_data{shared = Shared, held = Held, self = Self} =
+        Data1 = ensure_stream_guard(Data#h3_data{stream_guard = undefined}),
+    Guard = guard_pid(Data1),
+    ok = maps:foreach(
+        fun(StreamId, #shared{alias = Alias}) ->
+            nhttpc_stream_guard:opened(
+                Guard, stream_handle(Alias, Self), Alias, held_feeder(StreamId, Held)
+            )
+        end,
+        Shared
+    ),
+    Data1;
+handle_stream_guard_down(_MRef, Data) ->
+    Data.
+
+-spec held_feeder(nhttp_lib:stream_id(), #{nhttp_lib:stream_id() => #held{}}) ->
+    pid() | undefined.
+held_feeder(StreamId, Held) ->
+    case Held of
+        #{StreamId := #held{upload = #upload{feeder = Feeder}}} -> Feeder;
+        #{} -> undefined
     end.
 
 %%%-----------------------------------------------------------------------------
@@ -1171,6 +1466,9 @@ process_h3_event({data, StreamId, BodyData, EndStream}, Data) ->
     end;
 process_h3_event({trailers, StreamId, Trailers}, Data) ->
     case find_request_by_stream(StreamId, Data) of
+        {ok, Ref, #request_st{stream_mode = true} = ReqSt} ->
+            ok = stream_event(ReqSt, {trailers, Trailers}, Data#h3_data.self),
+            end_stream_on_fin(fin, Ref, StreamId, ReqSt, Data);
         {ok, Ref, ReqSt} ->
             Body = iolist_to_binary(lists:reverse(ReqSt#request_st.body_acc)),
             Response = ReqSt#request_st.response,
@@ -1277,10 +1575,11 @@ complete_request(Ref, undefined, #h3_data{requests = Requests} = Data) ->
 complete_request(
     Ref, StreamId, #h3_data{requests = Requests, stream_index = StreamIndex} = Data
 ) ->
-    release_slot_or_hand_to_body(StreamId, Data#h3_data{
+    Data1 = release_slot_or_hand_to_body(StreamId, Data#h3_data{
         requests = maps:remove(Ref, Requests),
         stream_index = maps:remove(StreamId, StreamIndex)
-    }).
+    }),
+    end_shared_request(StreamId, Data1).
 
 -doc """
 Give the stream slot of an ended request back, unless its body still
@@ -1307,6 +1606,9 @@ release_slot_or_hand_to_body(StreamId, #h3_data{held = Held} = Data) ->
     nhttp_h3:fin(),
     #h3_data{}
 ) -> #h3_data{}.
+deliver_body_chunk(Ref, StreamId, #request_st{stream_mode = true} = ReqSt, Chunk, Size, Fin, Data) ->
+    ok = stream_data(ReqSt, Chunk, Data#h3_data.self),
+    end_stream_on_fin(Fin, Ref, StreamId, ReqSt#request_st{body_size = Size}, Data);
 deliver_body_chunk(Ref, StreamId, ReqSt, BodyData, _BodySize, fin, Data) ->
     Body = iolist_to_binary(lists:reverse([BodyData | ReqSt#request_st.body_acc])),
     Response = ReqSt#request_st.response,
@@ -1327,6 +1629,12 @@ deliver_body_chunk(Ref, _StreamId, ReqSt, BodyData, BodySize, nofin, Data) ->
     nhttp_h3:fin(),
     #h3_data{}
 ) -> #h3_data{}.
+deliver_response_headers(
+    Ref, StreamId, #request_st{stream_mode = true} = ReqSt, Response, Fin, Data
+) ->
+    #{status := Status, headers := Headers} = Response,
+    ok = stream_event(ReqSt, {headers, Status, Headers}, Data#h3_data.self),
+    end_stream_on_fin(Fin, Ref, StreamId, ReqSt#request_st{response = Response}, Data);
 deliver_response_headers(Ref, StreamId, ReqSt, Response, fin, Data) ->
     send_response(ReqSt, {ok, Response#{body => <<>>}}, Data#h3_data.self),
     complete_request(Ref, StreamId, Data);
@@ -1410,7 +1718,7 @@ header_size_breach(Headers, MaxSize) ->
     pid(),
     nhttp_lib:request(),
     nhttp_lib:stream_id(),
-    integer(),
+    integer() | infinity,
     nhttpc_conn:send_opts()
 ) ->
     #request_st{}.
@@ -1423,7 +1731,8 @@ make_request_st(StreamRef, CallerPid, Request, StreamId, Deadline, Opts) ->
         deadline = Deadline,
         max_response_size = maps:get(max_response_size, Opts, ?DEFAULT_MAX_RESPONSE_SIZE),
         max_header_size = maps:get(max_header_size, Opts, ?DEFAULT_MAX_HEADER_SIZE),
-        max_headers_count = maps:get(max_headers_count, Opts, ?DEFAULT_MAX_HEADERS_COUNT)
+        max_headers_count = maps:get(max_headers_count, Opts, ?DEFAULT_MAX_HEADERS_COUNT),
+        stream_mode = is_map_key(stream, Opts)
     }.
 
 -doc """
@@ -1470,6 +1779,9 @@ reset_stream_with_code(StreamId, Code, Data0) ->
 -spec send_response(
     #request_st{}, {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}, pid()
 ) -> ok.
+send_response(#request_st{stream_mode = true} = ReqSt, {error, Reason}, Self) ->
+    {error, Public} = nhttpc_error:wrap(Reason),
+    last_stream_event(ReqSt, {error, Public}, Self);
 send_response(
     #request_st{stream_ref = StreamRef, caller_pid = CallerPid}, {ok, _} = Result, Self
 ) ->
@@ -1585,14 +1897,15 @@ expire_request({_Ref, #request_st{stream_id = StreamId} = ReqSt}, Data) ->
     ),
     ok = release_stream_slot(Data),
     Data1 = reset_cancelled_stream(StreamId, Data),
-    Data1#h3_data{stream_index = maps:remove(StreamId, Data1#h3_data.stream_index)}.
+    Data2 = Data1#h3_data{stream_index = maps:remove(StreamId, Data1#h3_data.stream_index)},
+    end_shared_request(StreamId, Data2).
 
 -spec handle_check_request_timeouts(#h3_data{}) -> #h3_data{}.
 handle_check_request_timeouts(#h3_data{requests = Requests} = Data) ->
     Now = erlang:monotonic_time(millisecond),
     {Expired, Active} = maps:fold(
         fun(Ref, #request_st{deadline = Deadline} = ReqSt, {ExpAcc, ActAcc}) ->
-            case Deadline =/= undefined andalso Now >= Deadline of
+            case is_integer(Deadline) andalso Now >= Deadline of
                 true ->
                     {[{Ref, ReqSt} | ExpAcc], ActAcc};
                 false ->

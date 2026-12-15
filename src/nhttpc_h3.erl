@@ -50,7 +50,7 @@ header-to-response conversion is needed.
 %% EXPORTS - REQUEST BODY
 %%%-----------------------------------------------------------------------------
 -export([
-    next_body_frame/3,
+    next_body_frame/4,
     offer_capped/4
 ]).
 
@@ -300,19 +300,20 @@ execute_actions_noflush(Ctx, [{close_connection, Code, _Reason} | _Rest]) ->
 %%%-----------------------------------------------------------------------------
 -doc """
 Cut the next DATA frame of a request body. The frame carries at most
-16384 octets of payload, and the last frame carries `fin`. `Rest` is the
-part of `Body` that is not cut yet. The frames are sub-binaries of
-`Body`, so the body is not copied.
+16384 octets of payload, and the last frame of `Body` carries `LastFin`:
+`fin` for a whole body, `nofin` for one piece of a body from a source.
+`Rest` is the part of `Body` that is not cut yet. The frames are
+sub-binaries of `Body`, so the body is not copied.
 """.
--spec next_body_frame(nhttp_h3:conn(), nhttp_lib:stream_id(), binary()) ->
+-spec next_body_frame(nhttp_h3:conn(), nhttp_lib:stream_id(), binary(), nhttp_h3:fin()) ->
     {ok, nhttp_h3:conn(), [nhttp_h3:action()], binary()} | {error, nhttp_h3:h3_error()}.
-next_body_frame(H3Conn, StreamId, Body) ->
+next_body_frame(H3Conn, StreamId, Body, LastFin) ->
     {Payload, Rest, Fin} =
         case Body of
             <<Head:?MAX_DATA_PAYLOAD/binary, Tail/binary>> when byte_size(Tail) > 0 ->
                 {Head, Tail, nofin};
             _ ->
-                {Body, <<>>, fin}
+                {Body, <<>>, LastFin}
         end,
     case nhttp_h3:send_data(H3Conn, StreamId, Payload, Fin) of
         {ok, H3Conn1, Actions} -> {ok, H3Conn1, Actions, Rest};

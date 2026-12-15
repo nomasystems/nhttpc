@@ -2,20 +2,21 @@
 
 -moduledoc """
 Runs the source of a `{stream, Source}` request body for one stream of a
-shared HTTP/2 connection.
+shared HTTP/2 or HTTP/3 connection.
 
 The source does not run in the connection process, because a slow
 source would stop each stream of that connection. One process for each
 upload runs it. `nhttpc_conn` asks that process for one piece when the
-send queue of the stream is empty, so the stream window of the peer is
-the backpressure on the source.
+send queue of the stream is empty, and `nhttpc_h3_conn` when QUIC took
+every octet of the stream, so the stream window of the peer is the
+backpressure on the source.
 
 The process uses `proc_lib` and a selective receive, not `gen_server`.
 Its mailbox belongs to the iterator: an iterator can wait for messages,
 and a `gen_server` loop would take them between two calls.
 
-The process stops after the last piece. Before that, `nhttpc_conn`
-stops it when the stream ends, `nhttpc_stream_guard` stops it when the
+The process stops after the last piece. Before that, the connection
+process stops it when the stream ends, `nhttpc_stream_guard` stops it when the
 connection exits, and it stops by itself when its owner exits while no
 call of the iterator runs.
 """.
