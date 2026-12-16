@@ -433,7 +433,9 @@ request_to_h2_headers_with_size(Req, Size) ->
 -doc """
 Stream the DATA frames of an iterator body. Each chunk is offered to the
 codec as it is pulled, and the last frame is an empty one with
-END_STREAM. The iterator is left alone once the peer ends the stream.
+END_STREAM. The iterator is left alone once the peer ends the stream. An
+iterator that fails resets the stream, so the peer discards the part of the
+body that it has.
 """.
 -spec stream_h2_upload_data(stream_iterator(), #h2_upload{}) ->
     {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
@@ -452,6 +454,7 @@ stream_h2_upload_data(Iterator, Upload) ->
                 drain_h2_queue(Upload1)
             end;
         {error, Reason} ->
+            ok = reset_h2_upload(Upload),
             nhttp_error:upload_error(Reason)
     end.
 
@@ -459,12 +462,9 @@ stream_h2_upload_data(Iterator, Upload) ->
 %% INTERNAL: HTTP/2 SEND QUEUE
 %%%-----------------------------------------------------------------------------
 -spec abort_h2_upload(#h2_upload{}) -> {error, nhttpc_error:any_reason()}.
-abort_h2_upload(#h2_upload{socket = Socket, h2_conn = H2Conn, stream_id = StreamId}) ->
-    {ok, _H2Conn1, RstFrame} = nhttp_h2:send_rst_stream(H2Conn, StreamId, cancel),
-    case nhttp_sock:send(Socket, RstFrame) of
-        ok -> nhttp_error:stream_refused();
-        {error, _Reason} -> nhttp_error:stream_refused()
-    end.
+abort_h2_upload(Upload) ->
+    ok = reset_h2_upload(Upload),
+    nhttp_error:stream_refused().
 
 -doc """
 Block on the socket for the peer's next frames, hand them to the codec
@@ -472,8 +472,7 @@ and write what it drained. A sender that stops reading while it waits
 for credit never sees the WINDOW_UPDATE it waits for (RFC 9113 Section
 5.2.2). A silent peer is a timeout with octets still queued: the stream
 is reset, so the peer discards a request it never processed, and the
-caller gets the retryable refusal. A write error on the RST_STREAM
-changes nothing: the caller closes the socket after the error.
+caller gets the retryable refusal.
 """.
 -spec await_h2_credit(#h2_upload{}) -> {ok, #h2_upload{}} | {error, nhttpc_error:any_reason()}.
 await_h2_credit(#h2_upload{socket = Socket, h2_conn = H2Conn, timeout = Timeout} = Upload) ->
@@ -680,6 +679,18 @@ send_h2_body(Socket, H2Conn, StreamId, Body, Timeout) ->
                 {ok, Upload1} ?= offer_h2_data(Body, Size, fin, Upload),
                 drain_h2_queue(Upload1)
             end
+    end.
+
+-doc """
+Cancel the stream of an upload that cannot end its body. A write error
+changes nothing: the caller closes the socket after the error.
+""".
+-spec reset_h2_upload(#h2_upload{}) -> ok.
+reset_h2_upload(#h2_upload{socket = Socket, h2_conn = H2Conn, stream_id = StreamId}) ->
+    {ok, _H2Conn1, RstFrame} = nhttp_h2:send_rst_stream(H2Conn, StreamId, cancel),
+    case nhttp_sock:send(Socket, RstFrame) of
+        ok -> ok;
+        {error, _Reason} -> ok
     end.
 
 -spec write_h2_frames(iodata(), non_neg_integer(), #h2_upload{}) ->

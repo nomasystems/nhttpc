@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3: a send that QUIC refuses fails only its request.
 - HTTP/3: a pooled body that outlives its response holds its stream slot
   until it ends.
+- HTTP/2: a oneshot upload whose source fails resets its stream with CANCEL
+  before the connection closes.
 - `oneshot` over TCP counts the connect in `timeouts.request`.
 - `oneshot` uses only the versions in `versions`. Over TLS, another
   negotiated protocol fails with `{tls_error, {handshake, {alpn, _}}}`.
