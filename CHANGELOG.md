@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first failure.
 - HTTP/3: `nhttpc:request/2` takes a `{stream, Source}` body with
   `via => {pool, Ref}` and `via => {conn, Conn}`.
+- `nhttpc_multipart` builds `multipart/form-data` request bodies from fields,
+  files and raw parts. File parts stream from disk.
+- `t:nhttpc:error/0` has a `{multipart_error, Reason}` arm.
+- `t:nhttpc:body_reason/0` has a `{file_size_changed, Path}` arm. A form whose
+  file changes size gives
+  `{body_error, {iterator, {file_size_changed, Path}}}`.
 
 ### Changed
 
