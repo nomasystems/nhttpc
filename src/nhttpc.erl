@@ -460,6 +460,14 @@ them in that process. The caller gets the result only. A source or an
 `on_upload_progress` that raises gives `{body_error, {iterator, Reason}}`,
 with `Reason` the exit reason of a process that raises the same way.
 
+The flow control windows of the peer bound the body of that request. The
+source gives the next chunk only when QUIC took the last one, and
+`on_upload_progress` reports the octets that QUIC took. The request
+timeout covers the body and the response. When the response ends before
+the body, the rest of the body still goes out, and `request/2` returns
+the response after it (RFC 9114 Section 4.1). STOP_SENDING or the request
+timeout ends that wait, and the answer is the response.
+
 ## Cookie jar
 
 ```erlang
