@@ -131,7 +131,9 @@ The vectors are under the license of web-platform-tests:
 ]).
 
 -export([
-    prop_cut_points_do_not_change_items/1
+    prop_cut_points_do_not_change_items/1,
+    prop_encoded_events_round_trip/1,
+    prop_encoder_rejects_what_a_field_cannot_carry/1
 ]).
 
 -export([
@@ -156,6 +158,7 @@ The vectors are under the license of web-platform-tests:
 -define(ELLIPSIS, 16#E2, 16#80, 16#A6).
 -define(WAIT_MS, 5000).
 -define(QUIET_MS, 200).
+-define(MAX_FIELD_PARTS, 12).
 
 all() ->
     [
@@ -237,7 +240,9 @@ groups() ->
             wpt_format_mime_valid_bogus
         ]},
         {properties, [], [
-            prop_cut_points_do_not_change_items
+            prop_cut_points_do_not_change_items,
+            prop_encoded_events_round_trip,
+            prop_encoder_rejects_what_a_field_cannot_carry
         ]},
         {limits, [parallel], [
             data_over_bound,
@@ -628,6 +633,44 @@ prop_cut_points_do_not_change_items(_Config) ->
     ?assert(triq:check(Prop, NumTests)),
     ?assert(counters:get(WithEvents, 1) > NumTests div 2).
 
+prop_encoded_events_round_trip(_Config) ->
+    WithCr = counters:new(1, []),
+    Prop = ?FORALL(
+        {Events, Cuts},
+        {list(encoder_input()), list(int(0, 8))},
+        begin
+            Bin = iolist_to_binary([encode(Event) || Event <- Events]),
+            {Expected, LastId} = decoded(Events),
+            {Whole, DWhole} = feed([Bin]),
+            {Pieces, DPieces} = feed(cut(Bin, Cuts)),
+            case lists:any(fun({_, _, Data}) -> has_octet([$\r], Data) end, Events) of
+                true -> counters:add(WithCr, 1, 1);
+                false -> ok
+            end,
+            Whole =:= Expected andalso
+                Pieces =:= Expected andalso
+                nhttpc_sse:last_event_id(DWhole) =:= LastId andalso
+                nhttpc_sse:last_event_id(DPieces) =:= LastId
+        end
+    ),
+    NumTests = 500,
+    ?assert(triq:check(Prop, NumTests)),
+    ?assert(counters:get(WithCr, 1) > NumTests div 2).
+
+prop_encoder_rejects_what_a_field_cannot_carry(_Config) ->
+    Type = ?FORALL(
+        {Before, Octet, After},
+        {octets(), elements([$\r, $\n]), octets()},
+        nhttp_sse:event([Before, Octet, After], <<"x">>) =:= {error, invalid_event_type}
+    ),
+    Id = ?FORALL(
+        {Before, Octet, After},
+        {octets(), elements([$\r, $\n, 0]), octets()},
+        nhttp_sse:id([Before, Octet, After]) =:= {error, invalid_id}
+    ),
+    ?assert(triq:check(Type)),
+    ?assert(triq:check(Id)).
+
 data_over_bound(_Config) ->
     D = nhttpc_sse:new(#{max_event_size => 16}),
     Body = <<"data: 0123456789\ndata: 12345\n\n">>,
@@ -881,6 +924,62 @@ token() ->
         <<"\r\r">>,
         <<"\r\n\r\n">>
     ]).
+
+octets() ->
+    ?LET(
+        Parts,
+        resize(
+            ?MAX_FIELD_PARTS,
+            list(
+                oneof([byte(), elements([$\r, $\n, <<"\r\n">>, <<"\n\r">>, $\s, $:, 0, <<?BOM>>])])
+            )
+        ),
+        iolist_to_binary(Parts)
+    ).
+
+encoder_input() ->
+    {oneof([none, id_value()]), oneof([none, type_value()]), octets()}.
+
+type_value() ->
+    ?LET(Octets, octets(), without([$\r, $\n], Octets)).
+
+id_value() ->
+    ?LET(Octets, octets(), without([$\r, $\n, 0], Octets)).
+
+without(Excluded, Octets) ->
+    <<<<C>> || <<C>> <= Octets, not lists:member(C, Excluded)>>.
+
+has_octet(Wanted, Octets) ->
+    without(Wanted, Octets) =/= Octets.
+
+encode({none, Type, Data}) ->
+    encode_event(Type, Data);
+encode({Id, Type, Data}) ->
+    {ok, IdField} = nhttp_sse:id(Id),
+    [IdField, encode_event(Type, Data)].
+
+encode_event(none, Data) ->
+    nhttp_sse:event(Data);
+encode_event(Type, Data) ->
+    {ok, Event} = nhttp_sse:event(Type, Data),
+    Event.
+
+decoded(Events) ->
+    lists:mapfoldl(fun decoded/2, <<>>, Events).
+
+decoded({none, Type, Data}, LastId) ->
+    {ev(decoded_type(Type), iolist_to_binary(line_ends_to_lf(Data)), LastId), LastId};
+decoded({Id, Type, Data}, _LastId) ->
+    decoded({none, Type, Data}, Id).
+
+decoded_type(none) -> <<"message">>;
+decoded_type(<<>>) -> <<"message">>;
+decoded_type(Type) -> Type.
+
+line_ends_to_lf(<<"\r\n", Rest/binary>>) -> [$\n | line_ends_to_lf(Rest)];
+line_ends_to_lf(<<$\r, Rest/binary>>) -> [$\n | line_ends_to_lf(Rest)];
+line_ends_to_lf(<<C, Rest/binary>>) -> [C | line_ends_to_lf(Rest)];
+line_ends_to_lf(<<>>) -> [].
 
 cut(Bin, []) ->
     [Bin];
