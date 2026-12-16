@@ -65,6 +65,9 @@ Every async surface delivers `{nhttpc, Handle, Event}` to its owner.
 - **Server-sent events**: `nhttpc_sse` decodes a `text/event-stream` body
   ([WHATWG HTML](https://html.spec.whatwg.org/multipage/server-sent-events.html))
   from the `data` events of `stream/2`
+- **Multipart forms**: `nhttpc_multipart` builds a `multipart/form-data` body
+  ([RFC 7578](https://www.rfc-editor.org/rfc/rfc7578)) from fields and files.
+  File parts stream from disk
 - **Secure defaults**: TLS peer verification against the system CAs
 - **Sealed error taxonomy**: every public spec returns `{error, nhttpc:error()}`
 - **Telemetry** events and OpenTelemetry metrics (opt-in)

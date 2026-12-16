@@ -468,6 +468,24 @@ the body, the rest of the body still goes out, and `request/2` returns
 the response after it (RFC 9114 Section 4.1). STOP_SENDING or the request
 timeout ends that wait, and the answer is the response.
 
+## Multipart forms
+
+`nhttpc_multipart:form/1` builds a `multipart/form-data` body from fields,
+files and raw parts, and the `content-type` for it:
+
+```erlang
+{ok, ContentType, Body} = nhttpc_multipart:form([
+    {field, <<"title">>, <<"Report">>},
+    {file, <<"report">>, "/data/report.pdf", #{content_type => <<"application/pdf">>}}
+]),
+{ok, Resp} = nhttpc:post(Url, Body, #{headers => [{<<"content-type">>, ContentType}]}).
+```
+
+A form without a file part is iodata. A form with a file part is a
+`{stream, Iterator, #{size => Size}}` body, with the rules of "Streaming
+uploads". A file that changes size before its last octet goes out stops the
+request with `{body_error, {iterator, {file_size_changed, Path}}}`.
+
 ## Cookie jar
 
 ```erlang
@@ -545,6 +563,7 @@ credential-bearing headers by default.
     | {body_error,        body_reason()}
     | {cookie_jar_error,  cookie_jar_reason()}
     | {sse_error,         sse_reason()}
+    | {multipart_error,   multipart_reason()}
     | {file_error,        file:posix() | badarg | terminated | system_limit}
     | pool_full
     | pool_closed.
@@ -786,6 +805,7 @@ init([]) ->
     handle/0,
     handle_kind/0,
     iterator/0,
+    multipart_reason/0,
     on_data_fun/0,
     opts/0,
     pool_opts/0,
@@ -1041,6 +1061,7 @@ HTTP/1.1 checkout is exclusive and ignores this option.
     | {body_error, body_reason()}
     | {cookie_jar_error, cookie_jar_reason()}
     | {sse_error, sse_reason()}
+    | {multipart_error, multipart_reason()}
     | {file_error, file_reason()}
     | pool_full
     | pool_closed.
@@ -1086,6 +1107,7 @@ flow control limit.
     {iterator, term()}
     | {file_read, file_reason()}
     | {file_open, file_reason()}
+    | {file_size_changed, file:filename_all()}
     | size_mismatch.
 
 -type cookie_jar_reason() ::
@@ -1094,6 +1116,12 @@ flow control limit.
     | {file, file:posix()}.
 
 -type sse_reason() :: {event_too_large, pos_integer()}.
+
+-type multipart_reason() ::
+    no_parts
+    | invalid_boundary
+    | {invalid_field, FieldName :: binary()}
+    | {file, file:filename_all(), file:posix() | badarg}.
 
 -type file_reason() :: file:posix() | badarg | terminated | system_limit.
 

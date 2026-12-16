@@ -4,8 +4,8 @@
 Canonical error taxonomy for nhttpc.
 
 Every error that crosses the public surface of `nhttpc`, `nhttpc_cookie_jar`,
-`nhttpc_sse` or `nhttpc_url` is shaped by this module so callers can pattern-match
-on `nhttpc:error/0` without destructuring upstream shapes.
+`nhttpc_multipart`, `nhttpc_sse` or `nhttpc_url` is shaped by this module so callers
+can pattern-match on `nhttpc:error/0` without destructuring upstream shapes.
 
 Two responsibilities:
 
@@ -33,6 +33,7 @@ values pass through unchanged.
     http_error/2,
     invalid_opts/1,
     invalid_request/1,
+    multipart_error/1,
     pool_closed/0,
     pool_full/0,
     protocol_error/2,
@@ -124,6 +125,11 @@ invalid_opts(Kind) ->
 -spec invalid_request(atom()) -> {error, nhttpc:error()}.
 invalid_request(Kind) ->
     {error, {invalid_request, Kind}}.
+
+-doc "Form body error, from `nhttpc_multipart:form/2`.".
+-spec multipart_error(nhttpc:multipart_reason()) -> {error, nhttpc:error()}.
+multipart_error(Reason) ->
+    {error, {multipart_error, Reason}}.
 
 -doc "Pool is shutting down / draining.".
 -spec pool_closed() -> {error, nhttpc:error()}.
@@ -441,6 +447,8 @@ wrap_reason({body_error, _} = E) ->
 wrap_reason({cookie_jar_error, _} = E) ->
     {error, E};
 wrap_reason({sse_error, _} = E) ->
+    {error, E};
+wrap_reason({multipart_error, _} = E) ->
     {error, E};
 wrap_reason({file_error, _} = E) ->
     {error, E};
