@@ -110,7 +110,7 @@ up a pool per backend.
 | `versions` | `[http2, http1_1]` | Allowed protocols, advertised via ALPN |
 | `tls` | `#{verify => verify_peer}` if scheme = https | TLS map (see below) |
 | `timeouts.connect` | 5 000 ms | TCP / TLS handshake budget |
-| `timeouts.checkout` | 5 000 ms | Wait for a free connection |
+| `timeouts.checkout` | 5 000 ms | Longest wait for a connection. A request can only lower it |
 | `timeouts.request` | 30 000 ms | End-to-end request budget |
 | `timeouts.idle` | 60 000 ms | Idle connection eviction |
 | `idle_timeout` | `timeouts.idle` | Same as `timeouts.idle`, and takes precedence over it |
@@ -1410,6 +1410,7 @@ on a shared connection. Another protocol returns
   `consume/2` returned. `consume_initial => infinity` removes the bound.
   No `pause` and no `resume` event is sent.
 - `timeouts.request` bounds the whole stream. `infinity` is legal.
+  The wait for a pooled connection ends at `timeouts.checkout`.
 - `cancel/1` and the exit of the owner reset the stream. The connection
   stays open.
 - The body is not decompressed.
@@ -1453,8 +1454,9 @@ start_stream(oneshot, Req, UrlInfo, Opts) ->
         nhttpc_stream_worker:start(self(), Req, UrlInfo, Opts)
     end;
 start_stream({pool, PoolRef}, Req, _UrlInfo, Opts) ->
+    Checkout = nhttpc_opts:timeout(checkout, Opts, infinity),
     nhttpc_request:open_shared_stream(
-        {pool, PoolRef}, Req, nhttpc_opts:timeout(request, Opts), stream_send_opts(Opts)
+        {pool, PoolRef, Checkout}, Req, nhttpc_opts:timeout(request, Opts), stream_send_opts(Opts)
     );
 start_stream({conn, #{pid := ConnPid, version := http2}}, Req, _UrlInfo, Opts) ->
     nhttpc_request:open_shared_stream(

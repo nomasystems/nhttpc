@@ -55,7 +55,7 @@ A peer can lower the bound below the live stream count. Open streams
 survive, new reservations stop until the live count falls under the new
 bound, and a request that the pool admitted against the old bound is
 refused by `nhttp_h2:open_stream/1` before any frame leaves the client.
-`request/4` re-dispatches such a request onto another connection.
+`request/5` re-dispatches such a request onto another connection.
 The same re-dispatch serves a request refused for lack of send credit.
 A re-dispatch never returns to the connection that refused: both
 checkout paths skip that pid for the next attempt, so under `pack` a
@@ -131,7 +131,7 @@ reservation covered it. See `nhttpc_stream_slots`.
 
 A body above the peer's initial stream window fits no fresh stream
 whatever the connection credit. The connection refuses it before a stream
-opens, and `request/4` re-dispatches it. That is the one way
+opens, and `request/5` re-dispatches it. That is the one way
 `refused_stream` reaches a reserved request.
 
 HTTP/3 carries its own flow control inside QUIC and publishes an
@@ -215,10 +215,10 @@ touching the manager.
     lookup_sup/1,
     manager/1,
     request/3,
-    request/4,
+    request/5,
     resolve/1,
     start_link/3,
-    stream/4,
+    stream/5,
     stream_released/2,
     target/1,
     update_max_streams/3,
@@ -528,13 +528,16 @@ manager(Ref) ->
 -spec request(pid() | term(), nhttp_lib:request(), timeout()) ->
     {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
 request(PoolRef, Req, Timeout) ->
-    request(PoolRef, Req, Timeout, #{}).
+    request(PoolRef, Req, Timeout, infinity, #{}).
 
 -doc false.
--spec request(pid() | term(), nhttp_lib:request(), timeout(), nhttpc_conn:send_opts()) ->
+-spec request(
+    pid() | term(), nhttp_lib:request(), timeout(), timeout(), nhttpc_conn:send_opts()
+) ->
     {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
-request(PoolRef, Req, Timeout, SendOpts) ->
-    do_request(PoolRef, Req, Timeout, SendOpts, erlang:monotonic_time(millisecond), 0, undefined).
+request(PoolRef, Req, Timeout, Checkout, SendOpts) ->
+    Start = erlang:monotonic_time(millisecond),
+    do_request(PoolRef, Req, Timeout, Checkout, SendOpts, Start, 0, undefined).
 
 -doc """
 Resolve any of `pool_ref()` / manager pid / supervisor pid to the canonical
@@ -570,17 +573,21 @@ start_link(Ref, Tab, Opts) ->
 
 -doc """
 Open one response stream on a pooled HTTP/2 connection, with the caller
-as its owner. A refused stream is re-dispatched as in `request/4`. The
+as its owner. A refused stream is re-dispatched as in `request/5`. The
 connection gives the slot back and tells the pool when the stream ends,
 and `nhttpc_conn:open_stream/4` tells the pool of a stream that did not
-open.
+open. `Checkout` bounds each wait for a connection, below the checkout
+timeout of the pool.
 """.
--spec stream(pid() | term(), nhttp_lib:request(), timeout(), nhttpc_conn:send_opts()) ->
+-spec stream(
+    pid() | term(), nhttp_lib:request(), timeout(), timeout(), nhttpc_conn:send_opts()
+) ->
     {ok, nhttpc:handle()} | {error, nhttpc:error()}.
-stream(PoolRef, Req, Timeout, SendOpts) ->
+stream(PoolRef, Req, Timeout, Checkout, SendOpts) ->
     #{stream := StreamOpts} = SendOpts,
     Pooled = SendOpts#{stream := StreamOpts#{pool => PoolRef}},
-    do_stream(PoolRef, Req, Timeout, Pooled, erlang:monotonic_time(millisecond), 0, undefined).
+    Start = erlang:monotonic_time(millisecond),
+    do_stream(PoolRef, Req, Timeout, Checkout, Pooled, Start, 0, undefined).
 
 -doc """
 Connection target (`scheme`, `host`, `port`) for the given pool
@@ -908,9 +915,10 @@ request is safe to send again whatever its method, and it must not depend
 on the caller opting in to retries: an idempotent-only retry policy is
 about a request the peer saw.
 The bound guards against a pathological loop only. The backpressure comes
-from `acquire/2`: with every connection at a lowered cap the caller
-queues as a waiter for the time it has left, which is what it would have
-done had the cap been correct at checkout time.
+from `acquire/4`: with every connection at a lowered cap the caller
+queues as a waiter for the time it has left, up to `Checkout` and the
+checkout timeout of the pool, which is what it would have done had the
+cap been correct at checkout time.
 A connection can also refuse a request for lack of send credit, with the
 same retryable reason and the same guarantee that the peer saw nothing.
 `Exclude` is the connection that refused the previous attempt. The next
@@ -921,15 +929,16 @@ slots by definition and `pack` would otherwise select it again.
     pid() | term(),
     nhttp_lib:request(),
     timeout(),
+    timeout(),
     nhttpc_conn:send_opts(),
     integer(),
     non_neg_integer(),
     pid() | undefined
 ) ->
     {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
-do_request(PoolRef, Req, Timeout, SendOpts, Start, Attempt, Exclude) ->
+do_request(PoolRef, Req, Timeout, Checkout, SendOpts, Start, Attempt, Exclude) ->
     BodySize = nhttpc_h2:credit_claim(Req),
-    case acquire(PoolRef, remaining_timeout(Timeout, Start), Exclude, BodySize) of
+    case acquire(PoolRef, checkout_wait(Timeout, Checkout, Start), Exclude, BodySize) of
         {ok, ConnPid, Owner} ->
             ConnMod = conn_module(Owner, ConnPid),
             {ok, StreamRef} = ConnMod:send_async(ConnPid, Req, self(), SendOpts),
@@ -940,7 +949,14 @@ do_request(PoolRef, Req, Timeout, SendOpts, Start, Attempt, Exclude) ->
                     case redispatch_allowed(Timeout, Start, Attempt) of
                         true ->
                             do_request(
-                                PoolRef, Req, Timeout, SendOpts, Start, Attempt + 1, ConnPid
+                                PoolRef,
+                                Req,
+                                Timeout,
+                                Checkout,
+                                SendOpts,
+                                Start,
+                                Attempt + 1,
+                                ConnPid
                             );
                         false ->
                             Refused
@@ -956,15 +972,16 @@ do_request(PoolRef, Req, Timeout, SendOpts, Start, Attempt, Exclude) ->
     pid() | term(),
     nhttp_lib:request(),
     timeout(),
+    timeout(),
     nhttpc_conn:send_opts(),
     integer(),
     non_neg_integer(),
     pid() | undefined
 ) ->
     {ok, nhttpc:handle()} | {error, nhttpc:error()}.
-do_stream(PoolRef, Req, Timeout, SendOpts, Start, Attempt, Exclude) ->
+do_stream(PoolRef, Req, Timeout, Checkout, SendOpts, Start, Attempt, Exclude) ->
     BodySize = nhttpc_h2:credit_claim(Req),
-    case acquire(PoolRef, remaining_timeout(Timeout, Start), Exclude, BodySize) of
+    case acquire(PoolRef, checkout_wait(Timeout, Checkout, Start), Exclude, BodySize) of
         {ok, ConnPid, _Owner} ->
             Remaining = remaining_timeout(Timeout, Start),
             Result = nhttpc_conn:open_stream(ConnPid, Req, SendOpts, Remaining),
@@ -975,7 +992,14 @@ do_stream(PoolRef, Req, Timeout, SendOpts, Start, Attempt, Exclude) ->
                     case redispatch_allowed(Timeout, Start, Attempt) of
                         true ->
                             do_stream(
-                                PoolRef, Req, Timeout, SendOpts, Start, Attempt + 1, ConnPid
+                                PoolRef,
+                                Req,
+                                Timeout,
+                                Checkout,
+                                SendOpts,
+                                Start,
+                                Attempt + 1,
+                                ConnPid
                             );
                         false ->
                             Refused
@@ -1076,6 +1100,8 @@ its deadline while capacity sits idle.
 The waiter keeps the connection it must not return to. A re-dispatched
 request that had to queue is served by another connection or not at all,
 which is what the caller asked for when it named the exclusion.
+The waiter waits for the shorter of the caller's timeout and the
+`timeouts.checkout` of the pool.
 """.
 -spec queue_waiter(gen_server:from(), timeout(), pid() | undefined, non_neg_integer(), #state{}) ->
     {noreply, #state{}}.
@@ -1083,7 +1109,7 @@ queue_waiter(From, Timeout, Exclude, BodySize, State) ->
     QueuedAt = erlang:monotonic_time(),
     Waiter = #waiter{
         from = From,
-        deadline = waiter_deadline(Timeout),
+        deadline = waiter_deadline(min(Timeout, State#state.checkout_timeout)),
         queued_at = QueuedAt,
         exclude = Exclude,
         body_size = BodySize
@@ -2432,6 +2458,11 @@ mgr_from_sup(SupPid) ->
     catch
         exit:_ -> {error, pool_not_found}
     end.
+
+-doc "Time an acquire may wait: what the request has left, bounded by `Checkout`.".
+-spec checkout_wait(timeout(), timeout(), integer()) -> timeout().
+checkout_wait(Timeout, Checkout, Start) ->
+    min(remaining_timeout(Timeout, Start), Checkout).
 
 -spec remaining_timeout(timeout(), integer()) -> timeout().
 remaining_timeout(infinity, _Start) ->

@@ -62,6 +62,8 @@
     open_timeout_cancels_the_stream/1,
     pool_without_a_request_timeout_serves/1,
     refused_stream_goes_to_another_connection/1,
+    request_checkout_timeout_caps_a_stream_body_wait/1,
+    request_checkout_timeout_caps_the_stream_wait/1,
     stream_on_an_open_connection/1,
     unknown_pool_is_an_error/1,
     wait_for_a_connection_counts_towards_the_stream_timeout/1
@@ -93,6 +95,8 @@
 -define(SHORT_TIMEOUT_MS, 300).
 -define(BUDGET_MS, 2000).
 -define(SLOW_PEER_MS, 2000).
+-define(CHECKOUT_MS, 200).
+-define(CHECKOUT_BOUND_MS, 1000).
 
 %%%-----------------------------------------------------------------------------
 %%% CT CALLBACKS
@@ -141,7 +145,9 @@ groups() ->
             connection_timeout_gives_the_stream_slot_back,
             pool_without_a_request_timeout_serves,
             open_timeout_cancels_the_stream,
-            refused_stream_goes_to_another_connection
+            refused_stream_goes_to_another_connection,
+            request_checkout_timeout_caps_the_stream_wait,
+            request_checkout_timeout_caps_a_stream_body_wait
         ]},
         {oneshot, [], [
             oneshot_owner_exit_leaves_no_process_and_no_socket,
@@ -728,6 +734,62 @@ refused_stream_goes_to_another_connection(Config) ->
     ok = wait_until(fun() -> maps:get(requests, peer_stats(Second)) =:= 1 end),
     lists:foreach(fun(Owner) -> Owner ! stop end, Owners),
     stop(Peer, Sup).
+
+%% The only stream slot is taken, so the second stream waits at the
+%% manager. The `timeouts.checkout` of the request ends that wait, below
+%% the request timeout and the checkout timeout of the pool.
+request_checkout_timeout_caps_the_stream_wait(Config) ->
+    {Peer, Sup, Conn} = start(ps_checkout_stream, Config, #{
+        settings => #{max_concurrent_streams => 1}
+    }),
+    Via = #{via => {pool, ps_checkout_stream}},
+    {ok, First} = nhttpc:stream(manual(), Via),
+    FirstId = stream_id(Conn, 1),
+    {Result, Elapsed} = timed(nhttpc, stream, [manual(), checkout_capped(Via)]),
+    ?assertEqual({error, {timeout, checkout}}, Result),
+    ok = assert_checkout_wait(Elapsed),
+    ok = nhttpc_h2_script_peer:command(Conn, {headers, FirstId, ok_headers(), fin}),
+    ?assertMatch({headers, 200, _}, event(First)),
+    ?assertEqual({done, normal}, event(First)),
+    stop(Peer, Sup).
+
+%% A `{stream, Source}` request body runs as a stream, and its wait for
+%% the only stream slot ends at the `timeouts.checkout` of the request.
+request_checkout_timeout_caps_a_stream_body_wait(Config) ->
+    {Peer, Sup, Conn} = start(ps_checkout_body, Config, #{
+        settings => #{max_concurrent_streams => 1}
+    }),
+    Via = #{via => {pool, ps_checkout_body}},
+    {ok, First} = nhttpc:stream(manual(), Via),
+    FirstId = stream_id(Conn, 1),
+    Req = #{method => post, path => <<"/body/0">>, headers => [], body => {stream, fun fin/0}},
+    {Result, Elapsed} = timed(nhttpc, request, [Req, checkout_capped(Via)]),
+    ?assertEqual({error, {timeout, checkout}}, Result),
+    ok = assert_checkout_wait(Elapsed),
+    ok = nhttpc_h2_script_peer:command(Conn, {headers, FirstId, ok_headers(), fin}),
+    ?assertMatch({headers, 200, _}, event(First)),
+    ?assertEqual({done, normal}, event(First)),
+    stop(Peer, Sup).
+
+-spec fin() -> fin.
+fin() ->
+    fin.
+
+-spec checkout_capped(nhttpc:opts()) -> nhttpc:opts().
+checkout_capped(Opts) ->
+    Opts#{timeouts => #{request => ?BUDGET_MS, checkout => ?CHECKOUT_MS}}.
+
+-spec timed(module(), atom(), [term()]) -> {term(), integer()}.
+timed(Module, Function, Args) ->
+    Start = erlang:monotonic_time(millisecond),
+    Result = apply(Module, Function, Args),
+    {Result, erlang:monotonic_time(millisecond) - Start}.
+
+-spec assert_checkout_wait(integer()) -> ok.
+assert_checkout_wait(Elapsed) when Elapsed >= ?CHECKOUT_MS, Elapsed < ?CHECKOUT_BOUND_MS ->
+    ok;
+assert_checkout_wait(Elapsed) ->
+    ct:fail("the checkout answered after ~b ms", [Elapsed]).
 
 %%%-----------------------------------------------------------------------------
 %%% ONESHOT

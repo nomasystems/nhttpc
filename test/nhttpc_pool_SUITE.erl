@@ -68,6 +68,13 @@
 -define(SWEEP_WAITER_LIMIT, 1000).
 -define(RELEASED_WAITER_TIMEOUT, 80).
 
+%% Checkout deadline tests. The waiter checker runs every 100 ms, so an
+%% answer arrives between the checkout timeout and the bound.
+-define(CHECKOUT_CAP_MS, 200).
+-define(CHECKOUT_POOL_MS, 3000).
+-define(CHECKOUT_REQUEST_MS, 5000).
+-define(CHECKOUT_BOUND_MS, 1000).
+
 %% Selection policy tests. The sweep window runs five intervals rather
 %% than three, so the first rotation past ?PACK_SWEEP_AGE always lands
 %% inside it.
@@ -143,7 +150,10 @@
 -export([
     pool_checkout_checkin/1,
     pool_checkout_timeout/1,
-    pool_multiple_checkouts/1
+    pool_multiple_checkouts/1,
+    pool_checkout_timeout_caps_the_wait/1,
+    pool_request_checkout_timeout_caps_the_wait/1,
+    pool_checkout_timeout_caps_a_dead_host/1
 ]).
 
 %% Request tests
@@ -360,7 +370,10 @@ groups() ->
             pool_checkout_checkin,
             pool_checkout_timeout,
             pool_multiple_checkouts,
-            pool_h1_still_exclusive
+            pool_h1_still_exclusive,
+            pool_checkout_timeout_caps_the_wait,
+            pool_request_checkout_timeout_caps_the_wait,
+            pool_checkout_timeout_caps_a_dead_host
         ]},
         {requests, [sequence], [
             pool_request,
@@ -814,6 +827,87 @@ pool_multiple_checkouts(Config) ->
     exit(PoolSup, shutdown),
     timer:sleep(100),
     ok.
+
+%% The only connection is out, so the request waits at the manager. The
+%% `timeouts.checkout` of the pool ends that wait, not the request timeout.
+pool_checkout_timeout_caps_the_wait(Config) ->
+    Port = proplists:get_value(server_port, Config),
+    PoolRef = test_pool_checkout_cap,
+    MgrPid = start_single_h1_pool(PoolRef, Port, ?CHECKOUT_CAP_MS),
+    {ok, Held} = nhttpc_pool:checkout(MgrPid, ?CHECKOUT_REQUEST_MS),
+    {Result, Elapsed} = timed_pool_get(PoolRef, Port, #{request => ?CHECKOUT_REQUEST_MS}),
+    ?assertEqual({error, {timeout, checkout}}, Result),
+    ok = assert_checkout_wait(Elapsed),
+    ok = nhttpc_pool:checkin(MgrPid, Held),
+    ok = nhttpc_pool_sup:stop(PoolRef).
+
+%% The `timeouts.checkout` of a request shortens the wait below the
+%% checkout timeout of the pool.
+pool_request_checkout_timeout_caps_the_wait(Config) ->
+    Port = proplists:get_value(server_port, Config),
+    PoolRef = test_pool_request_checkout_cap,
+    MgrPid = start_single_h1_pool(PoolRef, Port, ?CHECKOUT_POOL_MS),
+    {ok, Held} = nhttpc_pool:checkout(MgrPid, ?CHECKOUT_REQUEST_MS),
+    {Result, Elapsed} = timed_pool_get(PoolRef, Port, #{
+        request => ?CHECKOUT_REQUEST_MS, checkout => ?CHECKOUT_CAP_MS
+    }),
+    ?assertEqual({error, {timeout, checkout}}, Result),
+    ok = assert_checkout_wait(Elapsed),
+    ok = nhttpc_pool:checkin(MgrPid, Held),
+    ok = nhttpc_pool_sup:stop(PoolRef).
+
+%% No connection to a refused port ever opens. The request gets the
+%% checkout timeout of the pool, not its own request timeout.
+pool_checkout_timeout_caps_a_dead_host(_Config) ->
+    Port = closed_port(),
+    PoolRef = test_pool_checkout_dead_host,
+    {ok, PoolSup} = nhttpc_pool_sup:start_link(PoolRef, #{
+        host => <<"127.0.0.1">>,
+        port => Port,
+        size => 1,
+        max_overflow => 0,
+        timeouts => #{checkout => ?CHECKOUT_CAP_MS}
+    }),
+    unlink(PoolSup),
+    {Result, Elapsed} = timed_pool_get(PoolRef, Port, #{request => ?CHECKOUT_REQUEST_MS}),
+    ?assertEqual({error, {timeout, checkout}}, Result),
+    ok = assert_checkout_wait(Elapsed),
+    ok = nhttpc_pool_sup:stop(PoolRef).
+
+-spec start_single_h1_pool(atom(), inet:port_number(), timeout()) -> pid().
+start_single_h1_pool(PoolRef, Port, CheckoutMs) ->
+    {ok, PoolSup} = nhttpc_pool_sup:start_link(PoolRef, #{
+        host => <<"127.0.0.1">>,
+        port => Port,
+        size => 1,
+        max_overflow => 0,
+        timeouts => #{checkout => CheckoutMs}
+    }),
+    unlink(PoolSup),
+    MgrPid = nhttpc_pool:manager(PoolRef),
+    ok = nhttpc_pool:wait_ready(MgrPid, ?CHECKOUT_REQUEST_MS),
+    MgrPid.
+
+-spec timed_pool_get(atom(), inet:port_number(), nhttpc:timeouts()) ->
+    {{ok, nhttp_lib:response()} | {error, nhttpc:error()}, integer()}.
+timed_pool_get(PoolRef, Port, Timeouts) ->
+    Url = <<"http://127.0.0.1:", (integer_to_binary(Port))/binary, "/echo">>,
+    Start = erlang:monotonic_time(millisecond),
+    Result = nhttpc:get(Url, #{via => {pool, PoolRef}, timeouts => Timeouts}),
+    {Result, erlang:monotonic_time(millisecond) - Start}.
+
+-spec assert_checkout_wait(integer()) -> ok.
+assert_checkout_wait(Elapsed) when Elapsed >= ?CHECKOUT_CAP_MS, Elapsed < ?CHECKOUT_BOUND_MS ->
+    ok;
+assert_checkout_wait(Elapsed) ->
+    ct:fail("the checkout answered after ~b ms", [Elapsed]).
+
+-spec closed_port() -> inet:port_number().
+closed_port() ->
+    {ok, Listen} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(Listen),
+    ok = gen_tcp:close(Listen),
+    Port.
 
 %%%-----------------------------------------------------------------------------
 %%% REQUEST TESTS
