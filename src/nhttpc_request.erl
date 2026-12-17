@@ -685,18 +685,19 @@ without_alpn(Versions) ->
     {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
 do_pooled_request(Req, UrlInfo, PoolRef, Opts) when is_map(UrlInfo) ->
     Timeout = nhttpc_opts:timeout(request, Opts),
+    Checkout = nhttpc_opts:timeout(checkout, Opts, infinity),
     MaxRespSize = maps:get(max_response_size, Opts, ?DEFAULT_MAX_RESPONSE_SIZE),
     MaxHeaderSize = maps:get(max_header_size, Opts, ?DEFAULT_MAX_HEADER_SIZE),
     MaxHeadersCount = maps:get(max_headers_count, Opts, ?DEFAULT_MAX_HEADERS_COUNT),
     case is_streaming_body(maps:get(body, Req, <<>>)) of
         false ->
-            nhttpc_pool:request(PoolRef, Req, Timeout, #{
+            nhttpc_pool:request(PoolRef, Req, Timeout, Checkout, #{
                 max_response_size => MaxRespSize,
                 max_header_size => MaxHeaderSize,
                 max_headers_count => MaxHeadersCount
             });
         true ->
-            request_on_stream({pool, PoolRef}, Req, Timeout, MaxRespSize)
+            request_on_stream({pool, PoolRef, Checkout}, Req, Timeout, MaxRespSize)
     end.
 
 -spec do_poolless_h3_exchange(
@@ -891,7 +892,8 @@ poolless_exchange(Req, UrlInfo, EffectiveOpts, Sink) ->
 tcp_transport(ssl) -> ssl;
 tcp_transport(_) -> tcp.
 
--type shared_via() :: {pool, term()} | {conn, pid()}.
+-doc "A shared connection, or a pool and the checkout timeout of the request.".
+-type shared_via() :: {pool, term(), Checkout :: timeout()} | {conn, pid()}.
 
 -doc "The result of a step of a oneshot HTTP/3 exchange, with the last QUIC context.".
 -type h3_result(T) :: {ok, T, nquic:ctx()} | {error, nhttpc_error:any_reason(), nquic:ctx()}.
@@ -977,8 +979,8 @@ open_shared_stream(Via, Req, Timeout, SendOpts) ->
 
 -spec dispatch_stream(shared_via(), nhttp_lib:request(), timeout(), nhttpc_conn:send_opts()) ->
     {ok, nhttpc:handle()} | {error, nhttpc_error:any_reason()}.
-dispatch_stream({pool, PoolRef}, Req, Timeout, SendOpts) ->
-    nhttpc_pool:stream(PoolRef, Req, Timeout, SendOpts);
+dispatch_stream({pool, PoolRef, Checkout}, Req, Timeout, SendOpts) ->
+    nhttpc_pool:stream(PoolRef, Req, Timeout, Checkout, SendOpts);
 dispatch_stream({conn, ConnPid}, Req, Timeout, SendOpts) ->
     nhttpc_conn:open_stream(ConnPid, Req, SendOpts, Timeout).
 

@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tls.versions` takes `'tlsv1.2'` and `'tlsv1.3'` only. Other values give
   `{invalid_opts, {bad_tls_versions, Versions}}`, from `ws_open/2` too.
 - WebSocket honors `tls.certs_keys` and `tls.wildcard_hostname`.
+- A pooled request waits for a connection up to `timeouts.checkout`, not
+  `timeouts.request`.
 
 ### Security
 
@@ -71,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `oneshot` over TCP counts the connect in `timeouts.request`.
 - `oneshot` uses only the versions in `versions`. Over TLS, another
   negotiated protocol fails with `{tls_error, {handshake, {alpn, _}}}`.
+- A pooled request honors its own `timeouts.checkout`.
 
 ## [1.3.0] - 2026-12-02
 
