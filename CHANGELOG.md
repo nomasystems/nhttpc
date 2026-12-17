@@ -79,6 +79,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reset, or after 5000 ms or the request deadline, whichever comes first.
 - HTTP/2: a pooled body that outlives its response holds its stream slot
   and its request deadline, and the idle check and a GOAWAY wait for it.
+  A draining connection exits after the peer acknowledges a PING sent after
+  such a body, or after 5000 ms or the request deadline, whichever comes
+  first.
 - `oneshot` over TCP counts the connect in `timeouts.request`.
 - `oneshot` uses only the versions in `versions`. Over TLS, another
   negotiated protocol fails with `{tls_error, {handshake, {alpn, _}}}`.
