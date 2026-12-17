@@ -22,6 +22,12 @@ opens and with each DATA payload of the request as it arrives. `/early` is
 answered with a 200 and no body when the request opens, after the
 optional delay, and the request body is read to its end.
 
+With `slow_reader`, the peer reads like a loaded server: a receive buffer
+of 4096 octets, one TLS record for each activation of the socket, and a
+pause before the next one. Its input then waits in the kernel while it
+writes. A test that wants the TLS layer to read no further ahead sets the
+`ssl` environment key `internal_active_n` to 1 before it connects.
+
 Every connection records what the client did: the streams it opened, the
 request octets it sent, in all and on each stream, the streams whose
 request ended with END_STREAM, the DATA frames it sent and the largest of them,
@@ -83,7 +89,8 @@ GOAWAY with a chosen last stream id, and credits on read. This peer can.
     credit => credit_policy(),
     response_delay_ms => non_neg_integer(),
     response_body => non_neg_integer(),
-    after_first_response => [command()]
+    after_first_response => [command()],
+    slow_reader => boolean()
 }.
 
 -type stats() :: #{
@@ -114,6 +121,9 @@ GOAWAY with a chosen last stream id, and credits on read. This peer can.
 -define(ACCEPT_TIMEOUT, 1000).
 -define(HANDSHAKE_TIMEOUT, 10000).
 -define(ACTIVE_N, 64).
+-define(SLOW_ACTIVE_N, 1).
+-define(SLOW_RECBUF, 4096).
+-define(SLOW_REARM_MS, 5).
 -define(CALL_TIMEOUT, 5000).
 -define(DEFAULT_SETTINGS, #{max_concurrent_streams => 1000}).
 -define(DEFAULT_WINDOW, 65535).
@@ -195,6 +205,7 @@ start(Config, Opts) ->
         {certfile, CertFile},
         {keyfile, KeyFile},
         {alpn_preferred_protocols, [<<"h2">>]}
+        | reader_opts(Opts)
     ]),
     {ok, {_Addr, Port}} = ssl:sockname(LSock),
     Peer = spawn_link(?MODULE, controller, [LSock, Opts]),
@@ -294,7 +305,7 @@ conn(Sock, Opts) ->
     H2 = nhttp_h2:new(server, Settings#{max_concurrent_streams => infinity}),
     {ok, SettingsFrame} = nhttp_h2_frame:settings(Settings),
     ok = ssl:send(Sock, SettingsFrame),
-    ok = ssl:setopts(Sock, [{active, ?ACTIVE_N}]),
+    ok = ssl:setopts(Sock, [{active, active_n(Opts)}]),
     conn_loop(#conn{
         sock = Sock,
         h2 = H2,
@@ -303,6 +314,30 @@ conn(Sock, Opts) ->
         zero_window = maps:get(initial_window_size, Settings, ?DEFAULT_WINDOW) =:= 0,
         stats = new_stats()
     }).
+
+-spec reader_opts(opts()) -> [{recbuf, pos_integer()}].
+reader_opts(#{slow_reader := true}) -> [{recbuf, ?SLOW_RECBUF}];
+reader_opts(_Opts) -> [].
+
+-spec active_n(opts()) -> pos_integer().
+active_n(#{slow_reader := true}) -> ?SLOW_ACTIVE_N;
+active_n(_Opts) -> ?ACTIVE_N.
+
+-spec on_passive(#conn{}) -> #conn{}.
+on_passive(#conn{opts = #{slow_reader := true}} = Conn) ->
+    _TimerRef = erlang:send_after(?SLOW_REARM_MS, self(), rearm),
+    Conn;
+on_passive(#conn{sock = Sock, opts = Opts} = Conn) ->
+    ok = ssl:setopts(Sock, [{active, active_n(Opts)}]),
+    Conn.
+
+-doc "Activate the socket of a slow reader again. A socket that closed meanwhile ends the reads.".
+-spec rearm(#conn{}) -> #conn{}.
+rearm(#conn{sock = Sock, opts = Opts} = Conn) ->
+    case ssl:setopts(Sock, [{active, active_n(Opts)}]) of
+        ok -> Conn;
+        {error, _Reason} -> Conn#conn{closed = true}
+    end.
 
 -spec new_stats() -> stats().
 new_stats() ->
@@ -334,8 +369,9 @@ conn_loop(#conn{sock = Sock} = Conn) ->
         {ssl, Sock, Data} ->
             conn_loop(on_data(Data, Conn));
         {ssl_passive, Sock} ->
-            ok = ssl:setopts(Sock, [{active, ?ACTIVE_N}]),
-            conn_loop(Conn);
+            conn_loop(on_passive(Conn));
+        rearm ->
+            conn_loop(rearm(Conn));
         {respond, StreamId} ->
             conn_loop(flush(respond(StreamId, Conn)));
         {command, Command} ->

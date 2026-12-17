@@ -57,6 +57,7 @@
 -define(EARLY_FAILING_CHUNKS, 128).
 -define(EARLY_DEADLINE_MS, 1000).
 -define(EARLY_LONG_TIMEOUT_MS, 60000).
+-define(SLOW_INTERNAL_ACTIVE_N, 1).
 
 -export([
     all/0,
@@ -105,6 +106,7 @@
     h2_oneshot_early_response_returns_at_the_deadline/1,
     h2_oneshot_early_response_survives_a_close/1,
     h2_oneshot_source_error_after_early_response/1,
+    h2_oneshot_source_error_reaches_a_slow_reader/1,
     h2_oneshot_reset_after_early_response_stops_the_source/1,
     h3_iter_upload/1,
     h3_explicit_content_length/1,
@@ -195,6 +197,7 @@ groups() ->
             h2_oneshot_early_response_returns_at_the_deadline,
             h2_oneshot_early_response_survives_a_close,
             h2_oneshot_source_error_after_early_response,
+            h2_oneshot_source_error_reaches_a_slow_reader,
             h2_oneshot_reset_after_early_response_stops_the_source
         ]},
         {h3, [sequence], [
@@ -1026,6 +1029,27 @@ h2_oneshot_source_error_after_early_response(Config) ->
         nhttpc_h2_script_peer:stop(Peer)
     end.
 
+%% A peer that reads slowly gets the RST_STREAM of a failed source too. Its
+%% WINDOW_UPDATE frames reach the client after the error, so a close right
+%% after the RST_STREAM leaves input unread, becomes a TCP reset, and drops
+%% the RST_STREAM that still waits in a queue.
+h2_oneshot_source_error_reaches_a_slow_reader(Config) ->
+    Previous = application:get_env(ssl, internal_active_n),
+    ok = application:set_env(ssl, internal_active_n, ?SLOW_INTERNAL_ACTIVE_N),
+    {Peer, Port} = nhttpc_h2_script_peer:start(Config, #{slow_reader => true}),
+    try
+        Url = tls_url(Port, <<"/early">>),
+        ?assertEqual(
+            {error, {body_error, {iterator, h3_source_failed}}},
+            early_post(Url, #{body_from => {iter, failing_iterator(?EARLY_FAILING_CHUNKS)}})
+        ),
+        {ok, [PeerConn]} = nhttpc_h2_script_peer:wait_connections(Peer, 1, ?PEER_WAIT_MS),
+        ok = wait_peer_reset(PeerConn, ?FIRST_STREAM, cancel)
+    after
+        nhttpc_h2_script_peer:stop(Peer),
+        ok = restore_env(ssl, internal_active_n, Previous)
+    end.
+
 %% RST_STREAM(NO_ERROR) after a complete response stops the source, and
 %% the caller gets the response (RFC 9113 Section 8.1), long before the
 %% request deadline.
@@ -1809,3 +1833,8 @@ early_post(Url, Extra, Timeout) ->
 
 status_200() ->
     [{<<":status">>, <<"200">>}].
+
+restore_env(App, Key, undefined) ->
+    application:unset_env(App, Key);
+restore_env(App, Key, {ok, Value}) ->
+    application:set_env(App, Key, Value).

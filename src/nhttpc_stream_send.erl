@@ -85,6 +85,7 @@ holds what the send windows cannot take yet.
 %% MACROS
 %%%-----------------------------------------------------------------------------
 -define(DEFAULT_CHUNK_SIZE, 65536).
+-define(H2_CANCEL_WAIT_MS, 5000).
 
 %%%-----------------------------------------------------------------------------
 %% RECORDS
@@ -478,7 +479,7 @@ pull_h2_chunk(Iterator, Upload) ->
                 drain_h2_queue(Upload1)
             end;
         {error, Reason} ->
-            ok = reset_h2_upload(Upload),
+            ok = cancel_h2_upload(Upload),
             nhttp_error:upload_error(Reason)
     end.
 
@@ -533,11 +534,44 @@ a TCP reset that drops the end of the body.
 """.
 -spec confirm_h2_body(#h2_upload{}) ->
     {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
-confirm_h2_body(#h2_upload{socket = Socket, h2_conn = H2Conn} = Upload) ->
+confirm_h2_body(Upload) ->
+    send_h2_barrier([], Upload).
+
+-doc """
+Cancel the stream of an upload whose source failed, and wait until the
+peer read the RST_STREAM. The caller closes the socket next. A close with
+unread input becomes a TCP reset, and the reset drops the octets that
+still wait in a queue on either side. The RST_STREAM goes with a PING, and
+the wait for its ACK ends at the request deadline or after
+`?H2_CANCEL_WAIT_MS`, whichever comes first.
+""".
+-spec cancel_h2_upload(#h2_upload{}) -> ok.
+cancel_h2_upload(#h2_upload{h2_conn = H2Conn, stream_id = StreamId} = Upload) ->
+    {ok, H2Conn1, RstFrame} = nhttp_h2:send_rst_stream(H2Conn, StreamId, cancel),
+    Deadline = cancel_deadline(Upload#h2_upload.deadline),
+    Bounded = Upload#h2_upload{h2_conn = H2Conn1, deadline = Deadline},
+    {ok, _H2Conn, _Events} = send_h2_barrier(RstFrame, Bounded),
+    ok.
+
+-spec cancel_deadline(integer() | infinity) -> integer().
+cancel_deadline(infinity) ->
+    erlang:monotonic_time(millisecond) + ?H2_CANCEL_WAIT_MS;
+cancel_deadline(Deadline) ->
+    min(Deadline, erlang:monotonic_time(millisecond) + ?H2_CANCEL_WAIT_MS).
+
+-doc """
+Write `Before` and a PING in one write, then read the socket until the
+ACK of that PING or the deadline. The peer answers the PING only after it
+read every frame before it (RFC 9113 Section 6.7). A failure of the
+connection ends the wait.
+""".
+-spec send_h2_barrier(iodata(), #h2_upload{}) ->
+    {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
+send_h2_barrier(Before, #h2_upload{socket = Socket, h2_conn = H2Conn} = Upload) ->
     Opaque = <<(erlang:unique_integer()):64>>,
     {ok, H2Conn1, Frame} = nhttp_h2:send_ping(H2Conn, Opaque),
     Confirming = Upload#h2_upload{h2_conn = H2Conn1, state = confirming, ping = Opaque},
-    case nhttp_sock:send(Socket, Frame) of
+    case nhttp_sock:send(Socket, [Before, Frame]) of
         ok -> await_h2_ack(Confirming);
         {error, _Reason} -> finish_h2_upload(Confirming)
     end.
