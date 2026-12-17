@@ -18,10 +18,13 @@ frames of `S` octets each, as the windows of the client allow.
 `/reset/Code` is answered with RST_STREAM and that error code. `/manual`
 is answered by the test alone, with the `headers`, `data` and
 `rst_stream` commands. `/mirror` is answered with a 200 when the request
-opens and with each DATA payload of the request as it arrives.
+opens and with each DATA payload of the request as it arrives. `/early` is
+answered with a 200 and no body when the request opens, after the
+optional delay, and the request body is read to its end.
 
 Every connection records what the client did: the streams it opened, the
-request octets it sent, in all and on each stream, the DATA frames it sent and the largest of them,
+request octets it sent, in all and on each stream, the streams whose
+request ended with END_STREAM, the DATA frames it sent and the largest of them,
 the streams it reset, every WINDOW_UPDATE increment it returned, per
 stream and on the connection, and the octets the peer sent it. That is
 what the flow-control conformance cases assert on. A connection whose
@@ -89,6 +92,7 @@ GOAWAY with a chosen last stream id, and credits on read. This peer can.
     streams := [nhttp_lib:stream_id()],
     data_octets := non_neg_integer(),
     request_octets_streams := #{nhttp_lib:stream_id() => non_neg_integer()},
+    request_ends := [nhttp_lib:stream_id()],
     data_octets_while_zero := non_neg_integer(),
     data_frames := #{nhttp_lib:stream_id() => non_neg_integer()},
     max_data_frame := non_neg_integer(),
@@ -125,7 +129,8 @@ GOAWAY with a chosen last stream id, and credits on read. This peer can.
     | echo
     | {body, non_neg_integer()}
     | {frames, non_neg_integer(), pos_integer()}
-    | {reset, nhttp_h2:error_code()}.
+    | {reset, nhttp_h2:error_code()}
+    | early.
 
 -record(stream, {
     responded = false :: boolean(),
@@ -307,6 +312,7 @@ new_stats() ->
         streams => [],
         data_octets => 0,
         request_octets_streams => #{},
+        request_ends => [],
         data_octets_while_zero => 0,
         data_frames => #{},
         max_data_frame => 0,
@@ -374,7 +380,7 @@ on_event({request, StreamId, Request, Fin}, #conn{stats = Stats, streams = Strea
         streams = Streams#{StreamId => #stream{answer = path_answer(Request)}},
         stats = Stats#{requests => Requests + 1, streams => [StreamId | Seen]}
     },
-    open_answer(StreamId, Fin, Conn1);
+    open_answer(StreamId, Fin, note_end(StreamId, Fin, Conn1));
 on_event({data, StreamId, Payload, Fin}, #conn{stats = Stats, consumed = Consumed} = Conn) ->
     Size = byte_size(Payload),
     #{data_octets := Octets, data_octets_while_zero := Zero, request_octets_streams := PerStream} =
@@ -393,7 +399,7 @@ on_event({data, StreamId, Payload, Fin}, #conn{stats = Stats, consumed = Consume
             data_octets_while_zero => Zero + while_zero(Conn#conn.zero_window, Size)
         }
     },
-    data_answer(StreamId, Payload, Fin, Conn1);
+    data_answer(StreamId, Payload, Fin, note_end(StreamId, Fin, Conn1));
 on_event({window_update, 0, Increment}, #conn{stats = Stats} = Conn) ->
     #{client_credit_conn := Credit, sent_octets_conn := Sent, max_conn_window := Max} = Stats,
     NewCredit = Credit + Increment,
@@ -444,9 +450,17 @@ on_event({ping, _Data}, Conn) ->
 on_event({ping_ack, _Data}, #conn{stats = #{ping_acks := Acks} = Stats} = Conn) ->
     Conn#conn{stats = Stats#{ping_acks => Acks + 1}}.
 
+-spec note_end(nhttp_lib:stream_id(), nhttp_h2:fin(), #conn{}) -> #conn{}.
+note_end(StreamId, fin, #conn{stats = #{request_ends := Ends} = Stats} = Conn) ->
+    Conn#conn{stats = Stats#{request_ends => [StreamId | Ends]}};
+note_end(_StreamId, nofin, Conn) ->
+    Conn.
+
 -spec open_answer(nhttp_lib:stream_id(), nhttp_h2:fin(), #conn{}) -> #conn{}.
 open_answer(StreamId, Fin, #conn{streams = Streams} = Conn) ->
     case Streams of
+        #{StreamId := #stream{answer = early}} ->
+            maybe_schedule(StreamId, fin, Conn);
         #{StreamId := #stream{answer = echo}} ->
             Headers = [{<<":status">>, <<"200">>}],
             echo(StreamId, <<>>, Fin, send_headers(StreamId, Headers, nofin, Conn));
@@ -535,10 +549,13 @@ send_reset(StreamId, Code, #conn{h2 = H2, streams = Streams} = Conn) ->
 
 -spec fin_for(answer()) -> nhttp_h2:fin().
 fin_for({body, 0}) -> fin;
+fin_for(early) -> fin;
 fin_for({frames, 0, _Size}) -> fin;
 fin_for(_Answer) -> nofin.
 
 -spec send_answer(nhttp_lib:stream_id(), answer(), #conn{}) -> #conn{}.
+send_answer(_StreamId, early, Conn) ->
+    Conn;
 send_answer(_StreamId, {body, 0}, Conn) ->
     Conn;
 send_answer(StreamId, {body, BodySize}, Conn) ->
@@ -765,6 +782,8 @@ path_answer(#{path := <<"/reset/", Code/binary>>}) ->
     {reset, binary_to_existing_atom(Code)};
 path_answer(#{path := <<"/manual">>}) ->
     manual;
+path_answer(#{path := <<"/early">>}) ->
+    early;
 path_answer(#{path := <<"/mirror">>}) ->
     echo;
 path_answer(_Request) ->

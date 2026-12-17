@@ -37,6 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - WebSocket honors `tls.certs_keys` and `tls.wildcard_hostname`.
 - A pooled request waits for a connection up to `timeouts.checkout`, not
   `timeouts.request`.
+- HTTP/2: a response that ends before the request body no longer cuts the
+  body (RFC 9113 Section 8.1). On a pool and on a connection from
+  `open/2`, the response reaches the caller at once and the connection
+  sends the rest of the body. A `oneshot` request sends the rest of the
+  body, then returns the response. RST_STREAM from the server and the
+  request deadline stop the body.
 
 ### Security
 
@@ -70,6 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   until it ends.
 - HTTP/2: a oneshot upload whose source fails resets its stream with CANCEL
   before the connection closes.
+- HTTP/2: a pooled body that outlives its response holds its stream slot
+  and its request deadline, and the idle check and a GOAWAY wait for it.
 - `oneshot` over TCP counts the connect in `timeouts.request`.
 - `oneshot` uses only the versions in `versions`. Over TLS, another
   negotiated protocol fails with `{tls_error, {handshake, {alpn, _}}}`.

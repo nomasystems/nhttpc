@@ -73,6 +73,16 @@ process until the queue has room. The checkout claims no send credit for
 such a request: the octets are taken from the credit slot as they
 leave. The request is not sent again, so a timeout of it is a plain
 timeout.
+
+## Response before the end of the body
+
+A response that ends before the request body reaches the caller at once
+(RFC 9113 Section 8.1). The request stays in the process, marked
+`answered`, until its END_STREAM leaves, the peer resets the stream, or
+its deadline passes, which resets the stream with CANCEL. Until then it
+keeps its stream slot, the idle check and the draining exit wait for it,
+and the caller gets no second answer. The exit of the caller does not
+stop an iodata body. The exit of the owner of a source stops it.
 """.
 
 -include("nhttpc.hrl").
@@ -233,6 +243,7 @@ timeout.
     body_acc = [] :: [binary()],
     body_size = 0 :: non_neg_integer(),
     body_pending = false :: boolean(),
+    answered = false :: boolean(),
     max_response_size = ?DEFAULT_MAX_RESPONSE_SIZE :: pos_integer() | infinity,
     parse_opts = #{
         max_header_size => ?DEFAULT_MAX_HEADER_SIZE,
@@ -798,7 +809,7 @@ ready_loop(#conn_data{parent = Parent} = Data) ->
         {'$nhttpc_consume', Ref, Octets} ->
             ready_loop(handle_consume(Ref, Octets, Data));
         {'$nhttpc_upload', Ref, Piece} ->
-            ready_loop(handle_upload(Ref, Piece, Data));
+            maybe_h2_state_transition_ready(handle_upload(Ref, Piece, Data));
         {'$call', From, wait_ready} ->
             reply(From, ok),
             ready_loop(Data);
@@ -1629,7 +1640,7 @@ process_h2_event({response, StreamId, Response, EndStream}, Data) ->
             case EndStream of
                 fin ->
                     Data1 = serve_response(ReqSt, Response#{body => <<>>}, Data),
-                    complete_request(Ref, StreamId, Data1);
+                    end_response(Ref, StreamId, ReqSt, Data1);
                 nofin ->
                     NewReqSt = ReqSt#request_st{response = Response},
                     update_request(Ref, NewReqSt, Data)
@@ -1646,7 +1657,7 @@ process_h2_event({trailers, StreamId, Trailers}, Data) ->
             Body = iolist_to_binary(lists:reverse(ReqSt#request_st.body_acc)),
             Response = ReqSt#request_st.response,
             Data1 = serve_response(ReqSt, Response#{body => Body, trailers => Trailers}, Data),
-            complete_request(Ref, StreamId, Data1);
+            end_response(Ref, StreamId, ReqSt, Data1);
         error ->
             Data
     end;
@@ -1673,7 +1684,7 @@ process_h2_event({data, StreamId, BodyData, EndStream}, Data) ->
                             Body = iolist_to_binary(lists:reverse(NewBodyAcc)),
                             Response = ReqSt#request_st.response,
                             Data2 = serve_response(ReqSt, Response#{body => Body}, Data1),
-                            complete_request(Ref, StreamId, Data2);
+                            end_response(Ref, StreamId, ReqSt, Data2);
                         nofin ->
                             NewReqSt = ReqSt#request_st{
                                 body_acc = NewBodyAcc, body_size = NewBodySize
@@ -1742,6 +1753,8 @@ process_h2_event({window_update, _StreamId, _Increment}, Data) ->
 process_h2_event({data_sent, StreamId, Bytes, EndStream}, Data) ->
     ok = debit_send_credit(Bytes, Data),
     case {EndStream, find_request_by_stream(StreamId, Data)} of
+        {fin, {ok, Ref, #request_st{answered = true}}} ->
+            complete_request(Ref, StreamId, Data);
         {fin, {ok, Ref, ReqSt}} ->
             update_request(Ref, ReqSt#request_st{body_pending = false}, Data);
         {fin, error} ->
@@ -2264,6 +2277,8 @@ send_queue_report_due(ReportedAt, Now) ->
 -spec send_response(
     #request_st{}, {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}, pid()
 ) -> ok.
+send_response(#request_st{answered = true}, _Result, _Self) ->
+    ok;
 send_response(#request_st{stream = #stream_st{}} = ReqSt, {error, Reason}, _Self) ->
     {error, Public} = nhttpc_error:wrap(Reason),
     last_stream_event(ReqSt, {error, Public});
@@ -2365,9 +2380,41 @@ close_response_stream(_ReqSt, _Data) ->
 ) -> #conn_data{}.
 end_stream_on_fin(fin, Ref, StreamId, ReqSt, Data) ->
     ok = last_stream_event(ReqSt, {done, normal}),
-    abandon_upload(ReqSt, StreamId, complete_request(Ref, StreamId, Data));
+    end_response(Ref, StreamId, ReqSt, Data);
 end_stream_on_fin(nofin, Ref, _StreamId, ReqSt, Data) ->
     update_request(Ref, ReqSt, Data).
+
+-doc """
+End a request whose response is complete. A request whose body did not
+send its END_STREAM keeps its stream, and the body goes on to its end
+(RFC 9113 Section 8.1). The stream keeps its slot and its deadline until
+the END_STREAM leaves, the peer resets the stream, or the deadline
+passes. The codec stops tracking a stream once both sides ended it.
+""".
+-spec end_response(reference(), nhttp_lib:stream_id(), #request_st{}, #conn_data{}) ->
+    #conn_data{}.
+end_response(Ref, StreamId, ReqSt, #conn_data{h2_conn = H2Conn} = Data) ->
+    case nhttp_h2:stream_send_window(H2Conn, StreamId) of
+        {ok, _Window} -> keep_body(Ref, ReqSt, Data);
+        {error, {unknown_stream, StreamId}} -> complete_request(Ref, StreamId, Data)
+    end.
+
+-doc """
+Keep the stream of a request that has its response, for the rest of its
+body. The caller of an iodata body is no longer watched: the body is in
+the codec, and the exit of the caller does not stop it. The owner of a
+source still is, because the source runs for it.
+""".
+-spec keep_body(reference(), #request_st{}, #conn_data{}) -> #conn_data{}.
+keep_body(Ref, #request_st{stream = #stream_st{upload = #upload_st{}}} = ReqSt, Data) ->
+    update_request(Ref, answered(ReqSt), Data);
+keep_body(Ref, ReqSt, Data) ->
+    Data1 = demonitor_caller(Ref, Data),
+    update_request(Ref, (answered(ReqSt))#request_st{caller_mref = undefined}, Data1).
+
+-spec answered(#request_st{}) -> #request_st{}.
+answered(ReqSt) ->
+    ReqSt#request_st{answered = true, response = undefined, body_acc = [], body_size = 0}.
 
 -spec ensure_stream_guard(#conn_data{}) -> #conn_data{}.
 ensure_stream_guard(#conn_data{stream_guard = undefined, self = Self} = Data) ->
@@ -2484,18 +2531,6 @@ stream_pool(_StreamOpts) -> undefined.
 %% REQUEST BODY FROM A SOURCE
 %%%-----------------------------------------------------------------------------
 -doc """
-Close the request side of a stream whose response ended while its body
-was not complete. RFC 9113 Section 8.1 lets a server answer before the
-end of the request. The stream is then half-closed, and the RST_STREAM
-tells the peer that no more of the body comes.
-""".
--spec abandon_upload(#request_st{}, nhttp_lib:stream_id(), #conn_data{}) -> #conn_data{}.
-abandon_upload(#request_st{stream = #stream_st{upload = #upload_st{}}}, StreamId, Data) ->
-    reset_h2_stream(StreamId, Data);
-abandon_upload(_ReqSt, _StreamId, Data) ->
-    Data.
-
--doc """
 Ask the upload process of a request for its next piece, when the request
 has one, holds no piece, and the codec holds no octet of its stream. A
 call in any other state asks for nothing, so one demand at most is out
@@ -2602,7 +2637,11 @@ offered_upload(Ref, ReqSt, Sent, Fin, Frames, H2Conn, Data) ->
             Data1
     end.
 
--doc "The last piece of a body went to the codec. The upload process exits by itself.".
+-doc """
+The last piece of a body went to the codec. The upload process exits by
+itself. A request that has its response ends here when the END_STREAM
+left at once.
+""".
 -spec end_upload(reference(), #request_st{}, #conn_data{}) -> #conn_data{}.
 end_upload(
     Ref,
@@ -2611,7 +2650,13 @@ end_upload(
 ) ->
     erlang:demonitor(MRef, [flush]),
     Done = ReqSt#request_st{stream = Stream#stream_st{upload = undefined}},
-    update_request(Ref, Done, Data#conn_data{caller_monitors = maps:remove(MRef, Mons)}).
+    Data1 = update_request(Ref, Done, Data#conn_data{caller_monitors = maps:remove(MRef, Mons)}),
+    case Done of
+        #request_st{answered = true, stream_id = StreamId} ->
+            end_response(Ref, StreamId, Done, Data1);
+        #request_st{answered = false} ->
+            Data1
+    end.
 
 -spec open_upload(pid(), #request_st{}) -> #request_st{}.
 open_upload(Feeder, #request_st{stream = Stream} = ReqSt) ->
