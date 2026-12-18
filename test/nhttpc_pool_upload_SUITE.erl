@@ -928,15 +928,12 @@ goaway_waits_for_a_body_that_outlives_its_response(Config) ->
             via => {pool, pu_early_goaway}
         })
     ),
-    ok = wait_logged(requests, Conn, ConnPid, fun(#{requests := N}) -> N >= 1 end),
     Id = stream_id(Conn, 1),
     ok = nhttpc_h2_script_peer:command(Conn, {goaway, Id, no_error, <<>>}),
     ok = nhttpc_h2_script_peer:command(Conn, {ping, <<0:64>>}),
-    ok = wait_logged(ping_acks, Conn, ConnPid, fun(#{ping_acks := N}) -> N >= 1 end),
+    ok = wait_until(fun() -> maps:get(ping_acks, peer_stats(Conn)) >= 1 end),
     ok = nhttpc_h2_script_peer:command(Conn, {credit, eager}),
-    ok = wait_logged(request_ends, Conn, ConnPid, fun(#{request_ends := Ends}) ->
-        lists:member(Id, Ends)
-    end),
+    ok = wait_until(fun() -> lists:member(Id, request_ends(Conn)) end),
     ?assertEqual(#{Id => ?EARLY_IODATA}, sent_by_client(Conn)),
     ok = down(MRef),
     stop(Peer, Sup).
@@ -1308,29 +1305,6 @@ stream_id(Conn, Nth) ->
 -spec wait_reset(pid(), nhttp_lib:stream_id()) -> ok.
 wait_reset(Conn, Id) ->
     wait_until(fun() -> maps:is_key(Id, maps:get(resets, peer_stats(Conn))) end).
-
--doc "`wait_until/1` on the peer stats. A failure names the wait and dumps the stats.".
--spec wait_logged(atom(), pid(), pid(), fun((nhttpc_h2_script_peer:stats()) -> boolean())) -> ok.
-wait_logged(Label, Conn, ConnPid, Check) ->
-    wait_logged(Label, Conn, ConnPid, Check, ?WAIT_MS).
-
--spec wait_logged(
-    atom(), pid(), pid(), fun((nhttpc_h2_script_peer:stats()) -> boolean()), integer()
-) ->
-    ok.
-wait_logged(Label, Conn, ConnPid, Check, Remaining) ->
-    Stats = peer_stats(Conn),
-    case Check(Stats) of
-        true ->
-            ok;
-        false when Remaining =< 0 ->
-            ct:fail("~p never held. Client connection alive: ~p. Peer: ~p", [
-                Label, is_process_alive(ConnPid), maps:without([data_frames], Stats)
-            ]);
-        false ->
-            timer:sleep(?POLL_MS),
-            wait_logged(Label, Conn, ConnPid, Check, Remaining - ?POLL_MS)
-    end.
 
 -spec wait_until(fun(() -> boolean())) -> ok.
 wait_until(Check) ->
