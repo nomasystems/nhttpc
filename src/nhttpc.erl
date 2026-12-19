@@ -432,6 +432,13 @@ call returns. RST_STREAM from the server, a close of the connection or the
 request deadline ends that wait, and the answer is the response. At the
 deadline the client resets the stream with CANCEL.
 
+A source that returns `{error, Reason}` after the response is complete does
+not change the answer, on each `via` and on HTTP/2 and HTTP/3. A server
+that answers before the end of the body does not need the rest of it. The
+client resets the stream and logs a warning with the event
+`upload_failed_after_response`. The report holds `version`, `stream_id`,
+`peer` and `reason`.
+
 `request/2` takes a file source and an iterator with
 `via => {pool, Ref}` and `via => {conn, Conn}` on HTTP/2 and HTTP/3.
 `stream/2` takes them on HTTP/2. On that path:
@@ -445,7 +452,7 @@ deadline the client resets the stream with CANCEL.
 - An iterator that returns `{error, Reason}`, or that fails, resets the
   stream: RST_STREAM and CANCEL on HTTP/2, RESET_STREAM and
   H3_REQUEST_CANCELLED on HTTP/3. The answer is
-  `{body_error, {iterator, Reason}}`.
+  `{body_error, {iterator, Reason}}`, unless the response is complete.
 - `cancel/1`, the exit of the owner and the request timeout stop the
   source. The request timeout gives `{timeout, request}`.
 - A response that ends before the body does not stop the source. The
@@ -469,7 +476,8 @@ request. That process owns the QUIC connection, runs the source and
 calls `on_upload_progress`. An iterator that waits for messages gets
 them in that process. The caller gets the result only. A source or an
 `on_upload_progress` that raises gives `{body_error, {iterator, Reason}}`,
-with `Reason` the exit reason of a process that raises the same way.
+with `Reason` the exit reason of a process that raises the same way. After
+a complete response, the answer is the response.
 
 The flow control windows of the peer bound the body of that request. The
 source gives the next chunk only when QUIC took the last one, and

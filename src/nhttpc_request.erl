@@ -1784,9 +1784,17 @@ next_h3_chunk(Source, Exchange) ->
                 {ok, Exchange1} ?= cut_h3_frame(Exchange#h3_exchange{source = none}),
                 {wait, Exchange1}
             end;
-        {error, Reason} ->
-            {error, Reason, cancel_h3_request(Exchange)}
+        {error, _Reason} = Error ->
+            ok = report_late_h3_failure(Error, Exchange),
+            end_h3_exchange(Error, Exchange#h3_exchange{ctx = cancel_h3_request(Exchange)})
     end.
+
+-spec report_late_h3_failure({error, nhttpc_error:any_reason()}, #h3_exchange{}) -> ok.
+report_late_h3_failure(_Error, #h3_exchange{response = undefined}) ->
+    ok;
+report_late_h3_failure(Error, #h3_exchange{ctx = Ctx, stream_id = StreamId}) ->
+    #{addr := Addr, port := Port} = nquic_lib:ctx_peer(Ctx),
+    nhttpc_upload:report_late_failure(http3, StreamId, {ok, {Addr, Port}}, Error).
 
 -spec send_h3_rest(#h3_exchange{}) -> {ok, #h3_exchange{}} | h3_result(nhttp_lib:response()).
 send_h3_rest(#h3_exchange{rest = <<>>} = Exchange) ->

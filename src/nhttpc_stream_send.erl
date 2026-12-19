@@ -20,7 +20,8 @@ seen. Progress reports the octets written to the socket.
 A response that ends before the body does not stop it. The body goes on
 to its end, then a PING round trip shows that the peer read it, and the
 response returns. RST_STREAM from the peer, a lost connection or the
-request deadline ends the body first, and the response stands.
+request deadline ends the body first, and the response stands. It stands
+after a failure of the source too, and that failure goes to the log.
 """.
 
 -include("nhttpc.hrl").
@@ -449,7 +450,7 @@ END_STREAM. A response that ends first does not stop the iterator. The
 request deadline does, and the stream is reset with CANCEL. The
 iterator is left alone once the peer resets the stream. An iterator that
 fails resets the stream, so the peer discards the part of the body that it
-has.
+has. A complete response stands after that failure, which goes to the log.
 """.
 -spec stream_h2_upload_data(stream_iterator(), #h2_upload{}) ->
     {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
@@ -481,9 +482,19 @@ pull_h2_chunk(Iterator, Upload) ->
                 drain_h2_queue(Upload1)
             end;
         {error, Reason} ->
-            ok = cancel_h2_upload(Upload),
-            nhttp_error:upload_error(Reason)
+            fail_h2_upload(nhttp_error:upload_error(Reason), Upload)
     end.
+
+-spec fail_h2_upload({error, nhttpc_error:any_reason()}, #h2_upload{}) ->
+    {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
+fail_h2_upload(Error, #h2_upload{state = sending} = Upload) ->
+    ok = cancel_h2_upload(Upload),
+    Error;
+fail_h2_upload(Error, #h2_upload{state = answered} = Upload) ->
+    #h2_upload{socket = Socket, stream_id = StreamId} = Upload,
+    ok = nhttpc_upload:report_late_failure(http2, StreamId, nhttp_sock:peername(Socket), Error),
+    ok = cancel_h2_upload(Upload),
+    finish_h2_upload(Upload).
 
 %%%-----------------------------------------------------------------------------
 %% INTERNAL: HTTP/2 SEND QUEUE

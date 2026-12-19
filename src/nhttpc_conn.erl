@@ -81,7 +81,8 @@ A response that ends before the request body reaches the caller at once
 `answered`, until its END_STREAM leaves, the peer resets the stream, or
 its deadline passes, which resets the stream with CANCEL. Until then it
 keeps its stream slot, the idle check and the draining exit wait for it,
-and the caller gets no second answer. The exit of the caller does not
+and the caller gets no second answer. A source that fails in that state
+resets the stream and goes to the log. The exit of the caller does not
 stop an iodata body. The exit of the owner of a source stops it.
 
 ## Exit of a draining connection
@@ -2605,13 +2606,23 @@ demand_upload(_ReqSt, _Data) ->
 
 -doc """
 End a request whose body failed: the owner gets the error and the peer
-gets RST_STREAM with CANCEL.
+gets RST_STREAM with CANCEL. An owner that has its response gets no
+error, and the failure goes to the log.
 """.
 -spec fail_upload(reference(), #request_st{}, {error, nhttpc_error:any_reason()}, #conn_data{}) ->
     #conn_data{}.
 fail_upload(Ref, #request_st{stream_id = StreamId} = ReqSt, Error, #conn_data{self = Self} = Data) ->
     ok = send_response(ReqSt, Error, Self),
+    ok = report_late_failure(ReqSt, Error, Data),
     reset_h2_stream(StreamId, complete_request(Ref, StreamId, Data)).
+
+-spec report_late_failure(#request_st{}, {error, nhttpc_error:any_reason()}, #conn_data{}) -> ok.
+report_late_failure(#request_st{answered = false}, _Error, _Data) ->
+    ok;
+report_late_failure(
+    #request_st{answered = true, stream_id = StreamId}, Error, #conn_data{socket = Socket}
+) ->
+    nhttpc_upload:report_late_failure(http2, StreamId, nhttp_sock:peername(Socket), Error).
 
 -spec feeder(#request_st{}) -> pid() | undefined.
 feeder(#request_st{stream = #stream_st{upload = #upload_st{feeder = Feeder}}}) -> Feeder;

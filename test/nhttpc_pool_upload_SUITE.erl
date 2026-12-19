@@ -90,7 +90,10 @@ connection from `nhttpc:open/2`, for `nhttpc:request/2` and
     reset_after_the_response_stops_the_iterator/1,
     deadline_resets_a_body_that_outlives_its_response/1,
     idle_check_waits_for_a_body_that_outlives_its_response/1,
-    goaway_waits_for_a_body_that_outlives_its_response/1
+    goaway_waits_for_a_body_that_outlives_its_response/1,
+    source_failure_after_the_response_is_logged/1,
+    source_failure_before_the_response_is_not_logged/1,
+    source_failure_on_a_closed_socket_is_logged/1
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -117,6 +120,7 @@ connection from `nhttpc:open/2`, for `nhttpc:request/2` and
     h3_owner_exit_stops_the_iterator/1,
     h3_request_timeout_stops_the_iterator/1,
     h3_response_before_the_end_keeps_sending/1,
+    h3_source_failure_after_the_response_is_logged/1,
     h3_second_request_while_an_upload_waits/1,
     h3_small_window_stops_the_iterator/1,
     h3_stream_with_a_source_is_refused/1
@@ -228,7 +232,10 @@ groups() ->
             reset_after_the_response_stops_the_iterator,
             deadline_resets_a_body_that_outlives_its_response,
             idle_check_waits_for_a_body_that_outlives_its_response,
-            goaway_waits_for_a_body_that_outlives_its_response
+            goaway_waits_for_a_body_that_outlives_its_response,
+            source_failure_after_the_response_is_logged,
+            source_failure_before_the_response_is_not_logged,
+            source_failure_on_a_closed_socket_is_logged
         ]},
         {draining_exit, [parallel], [
             draining_exit_pings_after_the_end_of_a_source,
@@ -249,6 +256,7 @@ groups() ->
             h3_request_timeout_stops_the_iterator,
             h3_connection_exit_stops_the_iterator,
             h3_response_before_the_end_keeps_sending,
+            h3_source_failure_after_the_response_is_logged,
             h3_stream_with_a_source_is_refused
         ]}
     ].
@@ -961,6 +969,89 @@ goaway_waits_for_a_body_that_outlives_its_response(Config) ->
     ok = down(MRef),
     stop(Peer, Sup).
 
+%% The caller has the response when the source fails. The stream is reset,
+%% one warning reports the failure, and the connection goes on.
+source_failure_after_the_response_is_logged(Config) ->
+    ok = nhttpc_log_capture:attach(upload_failed_after_response),
+    try
+        {Peer, Port} = nhttpc_h2_script_peer:start(Config, #{}),
+        Sup = start_pool(pu_late_failure, Port, #{}),
+        {ok, [Conn]} = nhttpc_h2_script_peer:wait_connections(Peer, 1, ?WAIT_MS),
+        {ok, Connection} = nhttpc:open(#{host => <<"127.0.0.1">>, port => Port}, #{
+            versions => [http2], tls => #{verify => verify_none}
+        }),
+        {ok, [Conn, Opened]} = nhttpc_h2_script_peer:wait_connections(Peer, 2, ?WAIT_MS),
+        lists:foreach(
+            fun({Via, PeerConn, Last, Reason}) ->
+                Body = {stream, gate(self(), Last)},
+                ?assertMatch(
+                    {ok, #{status := 200}}, nhttpc:request(post(<<"/early">>, Body), #{via => Via})
+                ),
+                gate_reached() ! go,
+                Id = stream_id(PeerConn, 1),
+                ok = wait_reset(PeerConn, Id),
+                ?assertEqual(
+                    [
+                        #{
+                            event => upload_failed_after_response,
+                            level => warning,
+                            version => http2,
+                            stream_id => Id,
+                            peer => {{127, 0, 0, 1}, Port},
+                            reason => {body_error, {iterator, Reason}}
+                        }
+                    ],
+                    nhttpc_log_capture:reports(?WAIT_MS)
+                ),
+                ?assertMatch(
+                    {ok, #{status := 200}},
+                    nhttpc:request(get_request(<<"/body/10">>), #{via => Via})
+                )
+            end,
+            [
+                {{pool, pu_late_failure}, Conn, {error, boom}, boom},
+                {{conn, Connection}, Opened, {error, bang}, bang}
+            ]
+        ),
+        ok = nhttpc:close(Connection),
+        stop(Peer, Sup)
+    after
+        ok = nhttpc_log_capture:detach()
+    end.
+
+%% The caller gets the failure, so the log does not repeat it.
+source_failure_before_the_response_is_not_logged(Config) ->
+    ok = nhttpc_log_capture:attach(upload_failed_after_response),
+    try
+        {Peer, Sup, Conn} = start(pu_failure, Config, #{}),
+        ?assertEqual(
+            {error, {body_error, {iterator, boom}}},
+            nhttpc:request(post(<<"/manual">>, {stream, fun() -> {error, boom} end}), #{
+                via => {pool, pu_failure}
+            })
+        ),
+        ok = wait_reset(Conn, stream_id(Conn, 1)),
+        ?assertEqual([], nhttpc_log_capture:reports(0)),
+        stop(Peer, Sup)
+    after
+        ok = nhttpc_log_capture:detach()
+    end.
+
+%% A socket that closed first has no peer address. The report still goes out.
+source_failure_on_a_closed_socket_is_logged(_Config) ->
+    ok = nhttpc_log_capture:attach(upload_failed_after_response),
+    try
+        ok = nhttpc_upload:report_late_failure(
+            http2, 1, {error, closed}, {error, {body_error, {iterator, boom}}}
+        ),
+        ?assertMatch(
+            [#{peer := undefined, reason := {body_error, {iterator, boom}}}],
+            nhttpc_log_capture:reports(?WAIT_MS)
+        )
+    after
+        ok = nhttpc_log_capture:detach()
+    end.
+
 %%%-----------------------------------------------------------------------------
 %%% DRAINING EXIT
 %%%-----------------------------------------------------------------------------
@@ -1252,6 +1343,40 @@ h3_response_before_the_end_keeps_sending(Config) ->
     ok = wait_until(fun() -> h3_held(pu_h3_early) =:= 0 end),
     ok = assert_only_pin(Slots),
     stop_h3_peer(Peer, Sup).
+
+h3_source_failure_after_the_response_is_logged(Config) ->
+    ok = nhttpc_log_capture:attach(upload_failed_after_response),
+    try
+        {Peer, Sup} = start_h3_peer(pu_h3_late_failure, respond_early, #{}, Config),
+        Slots = pin_slot(pu_h3_late_failure),
+        ?assertMatch(
+            {ok, #{status := 200, body := <<"early">>}},
+            nhttpc:request(post(<<"/manual">>, {stream, gate(self(), {error, boom})}), #{
+                via => {pool, pu_h3_late_failure}
+            })
+        ),
+        gate_reached() ! go,
+        {request, StreamId, nofin} = peer_report(Peer, request),
+        ?assertEqual(
+            {stream_reset, StreamId, ?H3_REQUEST_CANCELLED}, peer_report(Peer, stream_reset)
+        ),
+        ?assertMatch(
+            [
+                #{
+                    level := warning,
+                    version := http3,
+                    stream_id := StreamId,
+                    peer := {{127, 0, 0, 1}, _Port},
+                    reason := {body_error, {iterator, boom}}
+                }
+            ],
+            nhttpc_log_capture:reports(?WAIT_MS)
+        ),
+        ok = assert_only_pin(Slots),
+        stop_h3_peer(Peer, Sup)
+    after
+        ok = nhttpc_log_capture:detach()
+    end.
 
 h3_stream_with_a_source_is_refused(Config) ->
     {Server, _Port, Sup} = start_h3(pu_h3_refuse_server, pu_h3_refuse, Config, #{}),

@@ -1045,19 +1045,23 @@ h2_oneshot_early_response_survives_a_close(Config) ->
         nhttpc_h2_script_peer:stop(Peer)
     end.
 
-%% A source that fails after the response fails the request, as before
-%% the response, and the peer gets RST_STREAM.
+%% The response stands when the source fails after it: the server did not
+%% need the rest of the body (RFC 9113 Section 8.1). The peer gets
+%% RST_STREAM, and one warning reports the failure.
 h2_oneshot_source_error_after_early_response(Config) ->
+    ok = nhttpc_log_capture:attach(upload_failed_after_response),
     {Peer, Port} = nhttpc_h2_script_peer:start(Config, #{}),
     try
         Url = tls_url(Port, <<"/early">>),
-        ?assertEqual(
-            {error, {body_error, {iterator, h3_source_failed}}},
+        ?assertMatch(
+            {ok, #{status := 200}},
             early_post(Url, #{body_from => {iter, failing_iterator(?EARLY_FAILING_CHUNKS)}})
         ),
         {ok, [PeerConn]} = nhttpc_h2_script_peer:wait_connections(Peer, 1, ?PEER_WAIT_MS),
-        ok = wait_peer_reset(PeerConn, ?FIRST_STREAM, cancel)
+        ok = wait_peer_reset(PeerConn, ?FIRST_STREAM, cancel),
+        assert_late_failure(http2)
     after
+        ok = nhttpc_log_capture:detach(),
         nhttpc_h2_script_peer:stop(Peer)
     end.
 
@@ -1071,8 +1075,8 @@ h2_oneshot_source_error_reaches_a_slow_reader(Config) ->
     {Peer, Port} = nhttpc_h2_script_peer:start(Config, #{slow_reader => true}),
     try
         Url = tls_url(Port, <<"/early">>),
-        ?assertEqual(
-            {error, {body_error, {iterator, h3_source_failed}}},
+        ?assertMatch(
+            {ok, #{status := 200}},
             early_post(Url, #{body_from => {iter, failing_iterator(?EARLY_FAILING_CHUNKS)}})
         ),
         {ok, [PeerConn]} = nhttpc_h2_script_peer:wait_connections(Peer, 1, ?PEER_WAIT_MS),
@@ -1406,11 +1410,14 @@ h3_oneshot_early_response_survives_a_close(Config) ->
     nhttpc_h3_raw_peer:stop(Peer).
 
 h3_oneshot_source_error_after_early_response(Config) ->
+    ok = nhttpc_log_capture:attach(upload_failed_after_response),
     {Peer, Url} = start_h3_peer(respond_early, #{}, Config),
-    ?assertEqual(
-        {error, {body_error, {iterator, h3_source_failed}}},
+    ?assertMatch(
+        {ok, #{status := 200, body := <<"early">>}},
         h3_post(Url, {stream, failing_iterator(?H3_FAILING_CHUNKS)})
     ),
+    assert_late_failure(http3),
+    ok = nhttpc_log_capture:detach(),
     nhttpc_h3_raw_peer:stop(Peer).
 
 h3_oneshot_source_throw_is_body_error(Config) ->
@@ -1489,6 +1496,21 @@ counted_iterator(Calls) ->
         ok = counters:add(Calls, 1, 1),
         {ok, binary:copy(<<"c">>, ?H3_CHUNK), counted_iterator(Calls)}
     end.
+
+%% One warning names the failure of the source and the peer.
+assert_late_failure(Version) ->
+    Reports = nhttpc_log_capture:reports(?PEER_WAIT_MS),
+    ?assertMatch(
+        [
+            #{
+                level := warning,
+                version := Version,
+                peer := {{127, 0, 0, 1}, _Port},
+                reason := {body_error, {iterator, h3_source_failed}}
+            }
+        ],
+        Reports
+    ).
 
 failing_iterator(0) ->
     fun() -> {error, h3_source_failed} end;

@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sends the rest of the body. A `oneshot` request sends the rest of the
   body, then returns the response. RST_STREAM from the server and the
   request deadline stop the body.
+- HTTP/2 and HTTP/3: a source that returns an error after a complete response
+  does not change the result. The request gives the response, and the
+  client logs an `upload_failed_after_response` warning.
 
 ### Security
 
