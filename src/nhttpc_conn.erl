@@ -84,12 +84,13 @@ keeps its stream slot, the idle check and the draining exit wait for it,
 and the caller gets no second answer. The exit of the caller does not
 stop an iodata body. The exit of the owner of a source stops it.
 
-A draining connection whose last request was such a body sends a PING
-after the END_STREAM and exits after the ACK, a failure of the
-connection, or the request deadline or 5000 ms, whichever comes first.
-The peer answers the PING only after it read the body (RFC 9113 Section
-6.7). An exit with octets in flight closes the socket with input unread,
-and the TCP reset that follows can drop the end of the body.
+## Exit of a draining connection
+
+A draining HTTP/2 connection sends a PING after its last request. It
+exits after the ACK, a failure of the connection, or 5000 ms, whichever
+comes first. The peer answers the PING only after it read every frame
+before it (RFC 9113 Section 6.7). An exit with octets in flight closes the
+socket with input unread, and the TCP reset that follows can drop them.
 """.
 
 -include("nhttpc.hrl").
@@ -166,7 +167,7 @@ and the TCP reset that follows can drop the end of the body.
 
 -type h1_mode() :: ready | draining.
 
--type exit_barrier() :: none | {owed, integer()} | {awaiting, binary(), reference()}.
+-type exit_barrier() :: none | {awaiting, binary(), reference()} | done.
 
 -type conn_opts() :: #{
     pool_mgr => pid(),
@@ -921,12 +922,18 @@ a reservation the lock-free checkout made before the cap dropped to
 zero, so its `{send, ...}` is still on its way and the process stays to
 refuse it. The grace timer bounds that wait, because a caller that died
 between its reservation and its send never releases the slot.
+
+An HTTP/2 connection sends one PING after its last request and waits for
+the ACK. The peer answers it only after it read every frame before it
+(RFC 9113 Section 6.7). A close with unread input becomes a TCP reset, and
+the reset drops what the peer did not read yet. A connection that drains
+opens no stream, so one PING covers every frame of every request.
 """.
 -spec exit_when_drained(#conn_data{}) -> no_return().
 exit_when_drained(#conn_data{requests = Requests} = Data) when map_size(Requests) > 0 ->
     draining_loop(Data);
-exit_when_drained(#conn_data{exit_barrier = {owed, Deadline}} = Data) ->
-    exit_when_drained(send_exit_barrier(Deadline, Data));
+exit_when_drained(#conn_data{protocol = http2, exit_barrier = none} = Data) ->
+    exit_when_drained(send_exit_barrier(Data));
 exit_when_drained(#conn_data{exit_barrier = {awaiting, _Opaque, _TimerRef}} = Data) ->
     draining_loop(Data);
 exit_when_drained(Data) ->
@@ -948,44 +955,24 @@ start_drain_grace(#conn_data{self = Self} = Data) ->
     Data#conn_data{drain_grace_ref = erlang:send_after(?DRAIN_GRACE_MS, Self, drain_grace)}.
 
 -doc """
-Owe a PING before the exit when the END_STREAM of a body that outlived its
-response leaves a draining connection. A connection that is not draining
-reads on, and owes nothing.
+Send the PING that the exit waits for, and arm the timer that bounds the
+wait. A write that fails leaves nothing to wait for.
 """.
--spec owe_exit_barrier(#request_st{}, #conn_data{}) -> #conn_data{}.
-owe_exit_barrier(ReqSt, #conn_data{goaway_received = true} = Data) ->
-    Data#conn_data{exit_barrier = {owed, exit_barrier_deadline(ReqSt)}};
-owe_exit_barrier(ReqSt, #conn_data{rotating = true} = Data) ->
-    Data#conn_data{exit_barrier = {owed, exit_barrier_deadline(ReqSt)}};
-owe_exit_barrier(_ReqSt, Data) ->
-    Data.
-
--spec exit_barrier_deadline(#request_st{}) -> integer().
-exit_barrier_deadline(#request_st{deadline = undefined}) ->
-    erlang:monotonic_time(millisecond) + ?EXIT_BARRIER_MS;
-exit_barrier_deadline(#request_st{deadline = Deadline}) ->
-    min(Deadline, erlang:monotonic_time(millisecond) + ?EXIT_BARRIER_MS).
-
--doc """
-Send the PING that the exit waits for, and arm the timer of its deadline.
-A write that fails leaves nothing to wait for.
-""".
--spec send_exit_barrier(integer(), #conn_data{}) -> #conn_data{}.
-send_exit_barrier(Deadline, #conn_data{h2_conn = H2Conn, socket = Socket, self = Self} = Data) ->
+-spec send_exit_barrier(#conn_data{}) -> #conn_data{}.
+send_exit_barrier(#conn_data{h2_conn = H2Conn, socket = Socket, self = Self} = Data) ->
     Opaque = crypto:strong_rand_bytes(8),
     {ok, H2Conn1, Frame} = nhttp_h2:send_ping(H2Conn, Opaque),
     case nhttp_sock:send(Socket, Frame) of
         ok ->
-            Wait = max(0, Deadline - erlang:monotonic_time(millisecond)),
-            TimerRef = erlang:start_timer(Wait, Self, exit_barrier),
+            TimerRef = erlang:start_timer(?EXIT_BARRIER_MS, Self, exit_barrier),
             Data#conn_data{h2_conn = H2Conn1, exit_barrier = {awaiting, Opaque, TimerRef}};
         {error, _Reason} ->
-            Data#conn_data{h2_conn = H2Conn1, exit_barrier = none}
+            Data#conn_data{h2_conn = H2Conn1, exit_barrier = done}
     end.
 
 -spec exit_barrier_timed_out(reference(), #conn_data{}) -> #conn_data{}.
 exit_barrier_timed_out(TimerRef, #conn_data{exit_barrier = {awaiting, _, TimerRef}} = Data) ->
-    Data#conn_data{exit_barrier = none};
+    Data#conn_data{exit_barrier = done};
 exit_barrier_timed_out(_StaleRef, Data) ->
     Data.
 
@@ -1806,7 +1793,7 @@ process_h2_event(
     {ping_ack, Opaque}, #conn_data{exit_barrier = {awaiting, Opaque, TimerRef}} = Data
 ) ->
     ok = erlang:cancel_timer(TimerRef, [{async, true}, {info, false}]),
-    Data#conn_data{exit_barrier = none};
+    Data#conn_data{exit_barrier = done};
 process_h2_event({ping_ack, _OtherData}, Data) ->
     Data;
 process_h2_event({window_update, ?CONNECTION_STREAM_ID, Increment}, Data) ->
@@ -1817,8 +1804,8 @@ process_h2_event({window_update, _StreamId, _Increment}, Data) ->
 process_h2_event({data_sent, StreamId, Bytes, EndStream}, Data) ->
     ok = debit_send_credit(Bytes, Data),
     case {EndStream, find_request_by_stream(StreamId, Data)} of
-        {fin, {ok, Ref, #request_st{answered = true} = ReqSt}} ->
-            complete_request(Ref, StreamId, owe_exit_barrier(ReqSt, Data));
+        {fin, {ok, Ref, #request_st{answered = true}}} ->
+            complete_request(Ref, StreamId, Data);
         {fin, {ok, Ref, ReqSt}} ->
             update_request(Ref, ReqSt#request_st{body_pending = false}, Data);
         {fin, error} ->

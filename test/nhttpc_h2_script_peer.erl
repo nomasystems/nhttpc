@@ -28,11 +28,13 @@ pause before the next one. Its input then waits in the kernel while it
 writes. A test that wants the TLS layer to read no further ahead sets the
 `ssl` environment key `internal_active_n` to 1 before it connects.
 
+With `ignore_pings`, the peer reads a PING and does not answer it.
+
 Every connection records what the client did: the streams it opened, the
 request octets it sent, in all and on each stream, the streams whose
 request ended with END_STREAM, the DATA frames it sent and the largest of them,
-the streams it reset, every WINDOW_UPDATE increment it returned, per
-stream and on the connection, and the octets the peer sent it. That is
+the streams it reset, the PINGs it sent, every WINDOW_UPDATE increment it
+returned, per stream and on the connection, and the octets the peer sent it. That is
 what the flow-control conformance cases assert on. A connection whose
 socket closes keeps its process alive so the record survives.
 
@@ -90,7 +92,8 @@ GOAWAY with a chosen last stream id, and credits on read. This peer can.
     response_delay_ms => non_neg_integer(),
     response_body => non_neg_integer(),
     after_first_response => [command()],
-    slow_reader => boolean()
+    slow_reader => boolean(),
+    ignore_pings => boolean()
 }.
 
 -type stats() :: #{
@@ -109,6 +112,7 @@ GOAWAY with a chosen last stream id, and credits on read. This peer can.
     sent_octets_conn := non_neg_integer(),
     sent_octets_streams := #{nhttp_lib:stream_id() => non_neg_integer()},
     settings_acks := non_neg_integer(),
+    pings := non_neg_integer(),
     ping_acks := non_neg_integer(),
     max_conn_window := integer(),
     max_stream_window := integer(),
@@ -357,6 +361,7 @@ new_stats() ->
         sent_octets_conn => 0,
         sent_octets_streams => #{},
         settings_acks => 0,
+        pings => 0,
         ping_acks => 0,
         max_conn_window => ?DEFAULT_WINDOW,
         max_stream_window => ?DEFAULT_WINDOW,
@@ -399,11 +404,21 @@ on_data(Data, #conn{h2 = H2} = Conn0) ->
         {ok, Events, H2b} ->
             after_events(lists:foldl(fun on_event/2, Conn#conn{h2 = H2b}, Events));
         {ok, Events, H2b, ToSend} ->
-            Conn1 = Conn#conn{h2 = H2b, out = [Conn#conn.out, ToSend]},
+            Conn1 = Conn#conn{h2 = H2b, out = [Conn#conn.out, replies(Events, ToSend, Conn)]},
             after_events(lists:foldl(fun on_event/2, Conn1, Events));
         {error, _Reason} ->
             Conn#conn{closed = true}
     end.
+
+-doc "What the codec answers to one read. A peer that ignores PINGs answers no read that holds one.".
+-spec replies([nhttp_h2:event()], iodata(), #conn{}) -> iodata().
+replies(Events, ToSend, #conn{opts = #{ignore_pings := true}}) ->
+    case lists:keymember(ping, 1, Events) of
+        true -> [];
+        false -> ToSend
+    end;
+replies(_Events, ToSend, _Conn) ->
+    ToSend.
 
 -spec after_events(#conn{}) -> #conn{}.
 after_events(Conn) ->
@@ -481,8 +496,8 @@ on_event({goaway, _StreamId, _Code, _Debug}, Conn) ->
     Conn;
 on_event({response, _StreamId, _Response, _Fin}, Conn) ->
     Conn;
-on_event({ping, _Data}, Conn) ->
-    Conn;
+on_event({ping, _Data}, #conn{stats = #{pings := Pings} = Stats} = Conn) ->
+    Conn#conn{stats = Stats#{pings => Pings + 1}};
 on_event({ping_ack, _Data}, #conn{stats = #{ping_acks := Acks} = Stats} = Conn) ->
     Conn#conn{stats = Stats#{ping_acks => Acks + 1}}.
 

@@ -94,6 +94,18 @@ connection from `nhttpc:open/2`, for `nhttpc:request/2` and
 ]).
 
 %%%-----------------------------------------------------------------------------
+%%% EXPORTS - DRAINING EXIT
+%%%-----------------------------------------------------------------------------
+-export([
+    draining_exit_pings_after_the_end_of_a_source/1,
+    draining_exit_pings_after_the_reset_of_a_failed_source/1,
+    draining_exit_pings_after_a_late_response/1,
+    draining_exit_pings_on_an_idle_connection/1,
+    draining_exit_pings_after_the_last_stream_of_a_connection/1,
+    draining_exit_stops_waiting_for_a_silent_peer/1
+]).
+
+%%%-----------------------------------------------------------------------------
 %%% EXPORTS - HTTP/3
 %%%-----------------------------------------------------------------------------
 -export([
@@ -145,6 +157,8 @@ connection from `nhttpc:open/2`, for `nhttpc:request/2` and
 -define(EARLY_IDLE_MS, 200).
 %% The idle check of a connection runs every 5000 ms at least.
 -define(EARLY_IDLE_WAIT_MS, 6000).
+%% The longest wait of a draining connection for the ACK of its PING.
+-define(EXIT_BARRIER_MS, 5000).
 
 %%%-----------------------------------------------------------------------------
 %%% CT CALLBACKS
@@ -161,6 +175,7 @@ all() ->
         {group, errors},
         {group, reject},
         {group, early_response},
+        {group, draining_exit},
         {group, h3}
     ].
 
@@ -214,6 +229,14 @@ groups() ->
             deadline_resets_a_body_that_outlives_its_response,
             idle_check_waits_for_a_body_that_outlives_its_response,
             goaway_waits_for_a_body_that_outlives_its_response
+        ]},
+        {draining_exit, [parallel], [
+            draining_exit_pings_after_the_end_of_a_source,
+            draining_exit_pings_after_the_reset_of_a_failed_source,
+            draining_exit_pings_after_a_late_response,
+            draining_exit_pings_on_an_idle_connection,
+            draining_exit_pings_after_the_last_stream_of_a_connection,
+            draining_exit_stops_waiting_for_a_silent_peer
         ]},
         {h3, [], [
             h3_file_source_arrives_with_its_length,
@@ -939,6 +962,110 @@ goaway_waits_for_a_body_that_outlives_its_response(Config) ->
     stop(Peer, Sup).
 
 %%%-----------------------------------------------------------------------------
+%%% DRAINING EXIT
+%%%-----------------------------------------------------------------------------
+
+%% A close with unread input can drop what the peer did not read yet, so a
+%% draining connection sends one PING and exits after its ACK. These cases
+%% count the PINGs that the peer read.
+draining_exit_pings_after_the_end_of_a_source(Config) ->
+    Piece = binary:copy(<<$p>>, ?PIECE),
+    lists:foreach(
+        fun({Pool, Last, Octets}) ->
+            {Peer, Sup, Conn} = start(Pool, Config, #{}),
+            MRef = monitor_connection(Pool),
+            {ok, #{status := 200}} = nhttpc:request(
+                post(<<"/early">>, {stream, gate(self(), Last)}), #{via => {pool, Pool}}
+            ),
+            Feeder = gate_reached(),
+            Id = stream_id(Conn, 1),
+            ok = drain(Conn, Id),
+            Feeder ! go,
+            ok = down(MRef),
+            #{request_ends := Ends, data_octets := Sent, pings := Pings} = peer_stats(Conn),
+            ?assertEqual({[Id], Octets, 1}, {Ends, Sent, Pings}),
+            stop(Peer, Sup)
+        end,
+        [
+            {pu_drain_fin, fin, 0},
+            {pu_drain_piece, {ok, Piece, chunks([])}, ?PIECE}
+        ]
+    ).
+
+draining_exit_pings_after_the_reset_of_a_failed_source(Config) ->
+    {Peer, Sup, Conn} = start(pu_drain_failed, Config, #{}),
+    MRef = monitor_connection(pu_drain_failed),
+    {ok, #{status := 200}} = nhttpc:request(
+        post(<<"/early">>, {stream, gate(self(), {error, boom})}),
+        #{via => {pool, pu_drain_failed}}
+    ),
+    Feeder = gate_reached(),
+    Id = stream_id(Conn, 1),
+    ok = drain(Conn, Id),
+    Feeder ! go,
+    ok = down(MRef),
+    #{resets := Resets, pings := Pings} = peer_stats(Conn),
+    ?assertEqual({#{Id => cancel}, 1}, {Resets, Pings}),
+    stop(Peer, Sup).
+
+%% The END_STREAM leaves before the response comes, and the response ends
+%% the last request of the connection.
+draining_exit_pings_after_a_late_response(Config) ->
+    {Peer, Sup, Conn} = start(pu_drain_late, Config, #{}),
+    MRef = monitor_connection(pu_drain_late),
+    {Caller, CallerMRef} = async(fun() ->
+        nhttpc:request(post(<<"/manual">>, pattern(?PIECE)), #{via => {pool, pu_drain_late}})
+    end),
+    Id = stream_id(Conn, 1),
+    ok = drain(Conn, Id),
+    ok = nhttpc_h2_script_peer:command(Conn, {headers, Id, [{<<":status">>, <<"200">>}], fin}),
+    ?assertMatch({ok, #{status := 200}}, async_result(Caller, CallerMRef)),
+    ok = down(MRef),
+    ?assertEqual(1, maps:get(pings, peer_stats(Conn))),
+    stop(Peer, Sup).
+
+%% The GOAWAY finds a connection with no request.
+draining_exit_pings_on_an_idle_connection(Config) ->
+    {Peer, Sup, Conn} = start(pu_drain_idle, Config, #{}),
+    MRef = monitor_connection(pu_drain_idle),
+    {ok, #{status := 200}} = nhttpc:request(
+        post(<<"/body/0">>, {stream, chunks([pattern(?PIECE)])}), #{via => {pool, pu_drain_idle}}
+    ),
+    Id = stream_id(Conn, 1),
+    ok = nhttpc_h2_script_peer:command(Conn, {goaway, Id, no_error, <<>>}),
+    ok = down(MRef),
+    ?assertEqual(1, maps:get(pings, peer_stats(Conn))),
+    stop(Peer, Sup).
+
+draining_exit_pings_after_the_last_stream_of_a_connection(Config) ->
+    {Peer, Port} = nhttpc_h2_script_peer:start(Config, #{}),
+    Sup = start_pool(pu_drain_rotate, Port, #{max_streams_per_connection => 1}),
+    {ok, [Conn]} = nhttpc_h2_script_peer:wait_connections(Peer, 1, ?WAIT_MS),
+    MRef = monitor_connection(pu_drain_rotate),
+    ?assertMatch(
+        {ok, #{status := 200}},
+        nhttpc:request(get_request(<<"/body/10">>), #{via => {pool, pu_drain_rotate}})
+    ),
+    ok = down(MRef),
+    ?assertEqual(1, maps:get(pings, peer_stats(Conn))),
+    stop(Peer, Sup).
+
+%% A peer that never answers the PING does not keep the connection.
+draining_exit_stops_waiting_for_a_silent_peer(Config) ->
+    {Peer, Sup, Conn} = start(pu_drain_silent, Config, #{ignore_pings => true}),
+    MRef = monitor_connection(pu_drain_silent),
+    {ok, #{status := 200}} = nhttpc:request(
+        get_request(<<"/body/10">>), #{via => {pool, pu_drain_silent}}
+    ),
+    Id = stream_id(Conn, 1),
+    Start = erlang:monotonic_time(millisecond),
+    ok = nhttpc_h2_script_peer:command(Conn, {goaway, Id, no_error, <<>>}),
+    ok = down(MRef, 2 * ?EXIT_BARRIER_MS),
+    ?assert(erlang:monotonic_time(millisecond) - Start >= ?EXIT_BARRIER_MS),
+    ?assertEqual(1, maps:get(pings, peer_stats(Conn))),
+    stop(Peer, Sup).
+
+%%%-----------------------------------------------------------------------------
 %%% HTTP/3
 %%%-----------------------------------------------------------------------------
 
@@ -1186,7 +1313,7 @@ counted_chunks(Calls, Chunks) ->
 
 -doc "An iterator that tells the test which process runs it and waits for `go`.".
 -spec gate(pid(), Result) -> nhttpc:iterator() when
-    Result :: {ok, iodata(), nhttpc:iterator()} | fin.
+    Result :: {ok, iodata(), nhttpc:iterator()} | fin | {error, term()}.
 gate(Test, Result) ->
     fun() ->
         Test ! {gate, self()},
@@ -1266,6 +1393,19 @@ stop_http1(Server, Sup) ->
 -spec pool_connections(atom()) -> tuple().
 pool_connections(Pool) ->
     nhttpc_registry:get_multiplexed_conns(registry(Pool)).
+
+-doc "Monitor the one connection of the pool.".
+-spec monitor_connection(atom()) -> reference().
+monitor_connection(Pool) ->
+    [{ConnPid, _Slots}] = tuple_to_list(pool_connections(Pool)),
+    monitor(process, ConnPid).
+
+-doc "Send a GOAWAY that keeps the streams up to `Id`, and wait until the client read it.".
+-spec drain(pid(), nhttp_lib:stream_id()) -> ok.
+drain(Conn, Id) ->
+    ok = nhttpc_h2_script_peer:command(Conn, {goaway, Id, no_error, <<>>}),
+    ok = nhttpc_h2_script_peer:command(Conn, {ping, <<0:64>>}),
+    wait_until(fun() -> maps:get(ping_acks, peer_stats(Conn)) >= 1 end).
 
 -doc "The connection processes under the connection supervisor of the pool.".
 -spec pool_members(atom()) -> [{pid(), term()}].
@@ -1364,9 +1504,13 @@ async_result(Pid, MRef) ->
 
 -spec down(reference()) -> ok.
 down(MRef) ->
+    down(MRef, ?WAIT_MS).
+
+-spec down(reference(), pos_integer()) -> ok.
+down(MRef, WaitMs) ->
     receive
         {'DOWN', MRef, process, _Pid, _Reason} -> ok
-    after ?WAIT_MS -> ct:fail("the process never exited")
+    after WaitMs -> ct:fail("the process never exited")
     end.
 
 %%%-----------------------------------------------------------------------------
