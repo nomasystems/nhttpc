@@ -961,7 +961,8 @@ release_held_slot(false, _Data) ->
 
 -doc """
 End a stream whose send failed for a reason other than flow control, or
-whose source failed. A request stream fails only its own request. A uni
+whose source failed. A request stream fails only its own request, and a
+request that has its response leaves the failure to the log. A uni
 stream of the client carries the control or a QPACK stream, so the
 connection cannot go on.
 """.
@@ -972,8 +973,11 @@ fail_send(StreamId, _Error, Data) when StreamId band 2#10 =:= 2#10 ->
 fail_send(StreamId, Error, Data) ->
     Data1 = drop_held(StreamId, Data),
     case find_request_by_stream(StreamId, Data1) of
-        {ok, Ref, ReqSt} -> abort_stream(Ref, StreamId, ReqSt, Error, Data1);
-        error -> reset_stream_with_code(StreamId, h3_request_cancelled, Data1)
+        {ok, Ref, ReqSt} ->
+            abort_stream(Ref, StreamId, ReqSt, Error, Data1);
+        error ->
+            ok = nhttpc_upload:report_late_failure(http3, StreamId, {ok, peer(Data1)}, Error),
+            reset_stream_with_code(StreamId, h3_request_cancelled, Data1)
     end.
 
 -doc """

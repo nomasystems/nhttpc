@@ -479,6 +479,7 @@ continue_h2_stream(nofin, Rest, Stream) ->
 ) ->
     {ok, term()} | {error, nhttpc_error:any_reason()}.
 do_h2_stream_request(Socket, Req, StreamOpts, Timeout, BodyTimeout) ->
+    Deadline = nhttpc_stream_send:h2_deadline(Timeout),
     H2Conn0 = nhttp_h2:new(client, nhttpc_h2:codec_settings()),
     Preface = nhttp_h2:preface(H2Conn0),
     Headers = nhttpc_h2:request_to_h2_headers(Req, h2_scheme(Req), h2_authority(Req)),
@@ -498,7 +499,7 @@ do_h2_stream_request(Socket, Req, StreamOpts, Timeout, BodyTimeout) ->
             ),
         ok ?= nhttpc_h2:send_with_error(Socket, HeaderFrame),
         {ok, H2Conn4, Events} ?=
-            nhttpc_stream_send:send_h2_body(Socket, H2Conn3, StreamId, Body, Timeout),
+            nhttpc_stream_send:send_h2_body(Socket, H2Conn3, StreamId, Body, Timeout, Deadline),
         Stream = #h2_stream{
             socket = Socket,
             h2_conn = H2Conn4,

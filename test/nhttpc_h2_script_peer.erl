@@ -18,12 +18,24 @@ frames of `S` octets each, as the windows of the client allow.
 `/reset/Code` is answered with RST_STREAM and that error code. `/manual`
 is answered by the test alone, with the `headers`, `data` and
 `rst_stream` commands. `/mirror` is answered with a 200 when the request
-opens and with each DATA payload of the request as it arrives.
+opens and with each DATA payload of the request as it arrives. `/early` is
+answered with a 200 and no body when the request opens, after the
+optional delay, and the request body is read to its end.
+
+With `slow_reader`, the peer reads like a loaded server: a receive buffer
+of 4096 octets, one TLS record for each activation of the socket, and a
+pause before the next one. Its input then waits in the kernel while it
+writes. A test that wants the TLS layer to read no further ahead sets the
+`ssl` environment key `internal_active_n` to 1 before it connects.
+
+With `ignore_pings`, the peer reads a PING and does not answer it. With
+`settings_delay_ms`, it waits before it sends its SETTINGS.
 
 Every connection records what the client did: the streams it opened, the
-request octets it sent, in all and on each stream, the DATA frames it sent and the largest of them,
-the streams it reset, every WINDOW_UPDATE increment it returned, per
-stream and on the connection, and the octets the peer sent it. That is
+request octets it sent, in all and on each stream, the streams whose
+request ended with END_STREAM, the DATA frames it sent and the largest of them,
+the streams it reset, the PINGs it sent, every WINDOW_UPDATE increment it
+returned, per stream and on the connection, and the octets the peer sent it. That is
 what the flow-control conformance cases assert on. A connection whose
 socket closes keeps its process alive so the record survives.
 
@@ -80,7 +92,10 @@ GOAWAY with a chosen last stream id, and credits on read. This peer can.
     credit => credit_policy(),
     response_delay_ms => non_neg_integer(),
     response_body => non_neg_integer(),
-    after_first_response => [command()]
+    after_first_response => [command()],
+    slow_reader => boolean(),
+    ignore_pings => boolean(),
+    settings_delay_ms => non_neg_integer()
 }.
 
 -type stats() :: #{
@@ -89,6 +104,7 @@ GOAWAY with a chosen last stream id, and credits on read. This peer can.
     streams := [nhttp_lib:stream_id()],
     data_octets := non_neg_integer(),
     request_octets_streams := #{nhttp_lib:stream_id() => non_neg_integer()},
+    request_ends := [nhttp_lib:stream_id()],
     data_octets_while_zero := non_neg_integer(),
     data_frames := #{nhttp_lib:stream_id() => non_neg_integer()},
     max_data_frame := non_neg_integer(),
@@ -98,6 +114,7 @@ GOAWAY with a chosen last stream id, and credits on read. This peer can.
     sent_octets_conn := non_neg_integer(),
     sent_octets_streams := #{nhttp_lib:stream_id() => non_neg_integer()},
     settings_acks := non_neg_integer(),
+    pings := non_neg_integer(),
     ping_acks := non_neg_integer(),
     max_conn_window := integer(),
     max_stream_window := integer(),
@@ -110,6 +127,9 @@ GOAWAY with a chosen last stream id, and credits on read. This peer can.
 -define(ACCEPT_TIMEOUT, 1000).
 -define(HANDSHAKE_TIMEOUT, 10000).
 -define(ACTIVE_N, 64).
+-define(SLOW_ACTIVE_N, 1).
+-define(SLOW_RECBUF, 4096).
+-define(SLOW_REARM_MS, 5).
 -define(CALL_TIMEOUT, 5000).
 -define(DEFAULT_SETTINGS, #{max_concurrent_streams => 1000}).
 -define(DEFAULT_WINDOW, 65535).
@@ -125,7 +145,8 @@ GOAWAY with a chosen last stream id, and credits on read. This peer can.
     | echo
     | {body, non_neg_integer()}
     | {frames, non_neg_integer(), pos_integer()}
-    | {reset, nhttp_h2:error_code()}.
+    | {reset, nhttp_h2:error_code()}
+    | early.
 
 -record(stream, {
     responded = false :: boolean(),
@@ -190,6 +211,7 @@ start(Config, Opts) ->
         {certfile, CertFile},
         {keyfile, KeyFile},
         {alpn_preferred_protocols, [<<"h2">>]}
+        | reader_opts(Opts)
     ]),
     {ok, {_Addr, Port}} = ssl:sockname(LSock),
     Peer = spawn_link(?MODULE, controller, [LSock, Opts]),
@@ -288,8 +310,9 @@ conn(Sock, Opts) ->
     Settings = maps:merge(?DEFAULT_SETTINGS, maps:get(settings, Opts, #{})),
     H2 = nhttp_h2:new(server, Settings#{max_concurrent_streams => infinity}),
     {ok, SettingsFrame} = nhttp_h2_frame:settings(Settings),
+    ok = timer:sleep(maps:get(settings_delay_ms, Opts, 0)),
     ok = ssl:send(Sock, SettingsFrame),
-    ok = ssl:setopts(Sock, [{active, ?ACTIVE_N}]),
+    ok = ssl:setopts(Sock, [{active, active_n(Opts)}]),
     conn_loop(#conn{
         sock = Sock,
         h2 = H2,
@@ -299,6 +322,30 @@ conn(Sock, Opts) ->
         stats = new_stats()
     }).
 
+-spec reader_opts(opts()) -> [{recbuf, pos_integer()}].
+reader_opts(#{slow_reader := true}) -> [{recbuf, ?SLOW_RECBUF}];
+reader_opts(_Opts) -> [].
+
+-spec active_n(opts()) -> pos_integer().
+active_n(#{slow_reader := true}) -> ?SLOW_ACTIVE_N;
+active_n(_Opts) -> ?ACTIVE_N.
+
+-spec on_passive(#conn{}) -> #conn{}.
+on_passive(#conn{opts = #{slow_reader := true}} = Conn) ->
+    _TimerRef = erlang:send_after(?SLOW_REARM_MS, self(), rearm),
+    Conn;
+on_passive(#conn{sock = Sock, opts = Opts} = Conn) ->
+    ok = ssl:setopts(Sock, [{active, active_n(Opts)}]),
+    Conn.
+
+-doc "Activate the socket of a slow reader again. A socket that closed meanwhile ends the reads.".
+-spec rearm(#conn{}) -> #conn{}.
+rearm(#conn{sock = Sock, opts = Opts} = Conn) ->
+    case ssl:setopts(Sock, [{active, active_n(Opts)}]) of
+        ok -> Conn;
+        {error, _Reason} -> Conn#conn{closed = true}
+    end.
+
 -spec new_stats() -> stats().
 new_stats() ->
     #{
@@ -307,6 +354,7 @@ new_stats() ->
         streams => [],
         data_octets => 0,
         request_octets_streams => #{},
+        request_ends => [],
         data_octets_while_zero => 0,
         data_frames => #{},
         max_data_frame => 0,
@@ -316,6 +364,7 @@ new_stats() ->
         sent_octets_conn => 0,
         sent_octets_streams => #{},
         settings_acks => 0,
+        pings => 0,
         ping_acks => 0,
         max_conn_window => ?DEFAULT_WINDOW,
         max_stream_window => ?DEFAULT_WINDOW,
@@ -328,8 +377,9 @@ conn_loop(#conn{sock = Sock} = Conn) ->
         {ssl, Sock, Data} ->
             conn_loop(on_data(Data, Conn));
         {ssl_passive, Sock} ->
-            ok = ssl:setopts(Sock, [{active, ?ACTIVE_N}]),
-            conn_loop(Conn);
+            conn_loop(on_passive(Conn));
+        rearm ->
+            conn_loop(rearm(Conn));
         {respond, StreamId} ->
             conn_loop(flush(respond(StreamId, Conn)));
         {command, Command} ->
@@ -357,11 +407,21 @@ on_data(Data, #conn{h2 = H2} = Conn0) ->
         {ok, Events, H2b} ->
             after_events(lists:foldl(fun on_event/2, Conn#conn{h2 = H2b}, Events));
         {ok, Events, H2b, ToSend} ->
-            Conn1 = Conn#conn{h2 = H2b, out = [Conn#conn.out, ToSend]},
+            Conn1 = Conn#conn{h2 = H2b, out = [Conn#conn.out, replies(Events, ToSend, Conn)]},
             after_events(lists:foldl(fun on_event/2, Conn1, Events));
         {error, _Reason} ->
             Conn#conn{closed = true}
     end.
+
+-doc "What the codec answers to one read. A peer that ignores PINGs answers no read that holds one.".
+-spec replies([nhttp_h2:event()], iodata(), #conn{}) -> iodata().
+replies(Events, ToSend, #conn{opts = #{ignore_pings := true}}) ->
+    case lists:keymember(ping, 1, Events) of
+        true -> [];
+        false -> ToSend
+    end;
+replies(_Events, ToSend, _Conn) ->
+    ToSend.
 
 -spec after_events(#conn{}) -> #conn{}.
 after_events(Conn) ->
@@ -374,7 +434,7 @@ on_event({request, StreamId, Request, Fin}, #conn{stats = Stats, streams = Strea
         streams = Streams#{StreamId => #stream{answer = path_answer(Request)}},
         stats = Stats#{requests => Requests + 1, streams => [StreamId | Seen]}
     },
-    open_answer(StreamId, Fin, Conn1);
+    open_answer(StreamId, Fin, note_end(StreamId, Fin, Conn1));
 on_event({data, StreamId, Payload, Fin}, #conn{stats = Stats, consumed = Consumed} = Conn) ->
     Size = byte_size(Payload),
     #{data_octets := Octets, data_octets_while_zero := Zero, request_octets_streams := PerStream} =
@@ -393,7 +453,7 @@ on_event({data, StreamId, Payload, Fin}, #conn{stats = Stats, consumed = Consume
             data_octets_while_zero => Zero + while_zero(Conn#conn.zero_window, Size)
         }
     },
-    data_answer(StreamId, Payload, Fin, Conn1);
+    data_answer(StreamId, Payload, Fin, note_end(StreamId, Fin, Conn1));
 on_event({window_update, 0, Increment}, #conn{stats = Stats} = Conn) ->
     #{client_credit_conn := Credit, sent_octets_conn := Sent, max_conn_window := Max} = Stats,
     NewCredit = Credit + Increment,
@@ -439,14 +499,22 @@ on_event({goaway, _StreamId, _Code, _Debug}, Conn) ->
     Conn;
 on_event({response, _StreamId, _Response, _Fin}, Conn) ->
     Conn;
-on_event({ping, _Data}, Conn) ->
-    Conn;
+on_event({ping, _Data}, #conn{stats = #{pings := Pings} = Stats} = Conn) ->
+    Conn#conn{stats = Stats#{pings => Pings + 1}};
 on_event({ping_ack, _Data}, #conn{stats = #{ping_acks := Acks} = Stats} = Conn) ->
     Conn#conn{stats = Stats#{ping_acks => Acks + 1}}.
+
+-spec note_end(nhttp_lib:stream_id(), nhttp_h2:fin(), #conn{}) -> #conn{}.
+note_end(StreamId, fin, #conn{stats = #{request_ends := Ends} = Stats} = Conn) ->
+    Conn#conn{stats = Stats#{request_ends => [StreamId | Ends]}};
+note_end(_StreamId, nofin, Conn) ->
+    Conn.
 
 -spec open_answer(nhttp_lib:stream_id(), nhttp_h2:fin(), #conn{}) -> #conn{}.
 open_answer(StreamId, Fin, #conn{streams = Streams} = Conn) ->
     case Streams of
+        #{StreamId := #stream{answer = early}} ->
+            maybe_schedule(StreamId, fin, Conn);
         #{StreamId := #stream{answer = echo}} ->
             Headers = [{<<":status">>, <<"200">>}],
             echo(StreamId, <<>>, Fin, send_headers(StreamId, Headers, nofin, Conn));
@@ -535,10 +603,13 @@ send_reset(StreamId, Code, #conn{h2 = H2, streams = Streams} = Conn) ->
 
 -spec fin_for(answer()) -> nhttp_h2:fin().
 fin_for({body, 0}) -> fin;
+fin_for(early) -> fin;
 fin_for({frames, 0, _Size}) -> fin;
 fin_for(_Answer) -> nofin.
 
 -spec send_answer(nhttp_lib:stream_id(), answer(), #conn{}) -> #conn{}.
+send_answer(_StreamId, early, Conn) ->
+    Conn;
 send_answer(_StreamId, {body, 0}, Conn) ->
     Conn;
 send_answer(StreamId, {body, BodySize}, Conn) ->
@@ -765,6 +836,8 @@ path_answer(#{path := <<"/reset/", Code/binary>>}) ->
     {reset, binary_to_existing_atom(Code)};
 path_answer(#{path := <<"/manual">>}) ->
     manual;
+path_answer(#{path := <<"/early">>}) ->
+    early;
 path_answer(#{path := <<"/mirror">>}) ->
     echo;
 path_answer(_Request) ->

@@ -49,7 +49,7 @@ connection from `nhttpc:open/2`, for `nhttpc:request/2` and
     connection_exit_stops_the_iterator/1,
     owner_exit_stops_the_iterator/1,
     request_timeout_stops_the_iterator/1,
-    response_before_the_end_of_the_body_stops_the_iterator/1,
+    response_before_the_end_of_the_body_keeps_the_iterator/1,
     stream_gets_data_before_the_iterator_ends/1,
     stream_on_an_open_connection/1
 ]).
@@ -81,6 +81,34 @@ connection from `nhttpc:open/2`, for `nhttpc:request/2` and
 ]).
 
 %%%-----------------------------------------------------------------------------
+%%% EXPORTS - EARLY RESPONSE
+%%%-----------------------------------------------------------------------------
+-export([
+    iodata_body_outlives_its_response/1,
+    source_body_outlives_its_response/1,
+    body_outlives_its_response_on_an_open_connection/1,
+    reset_after_the_response_stops_the_iterator/1,
+    deadline_resets_a_body_that_outlives_its_response/1,
+    idle_check_waits_for_a_body_that_outlives_its_response/1,
+    goaway_waits_for_a_body_that_outlives_its_response/1,
+    source_failure_after_the_response_is_logged/1,
+    source_failure_before_the_response_is_not_logged/1,
+    source_failure_on_a_closed_socket_is_logged/1
+]).
+
+%%%-----------------------------------------------------------------------------
+%%% EXPORTS - DRAINING EXIT
+%%%-----------------------------------------------------------------------------
+-export([
+    draining_exit_pings_after_the_end_of_a_source/1,
+    draining_exit_pings_after_the_reset_of_a_failed_source/1,
+    draining_exit_pings_after_a_late_response/1,
+    draining_exit_pings_on_an_idle_connection/1,
+    draining_exit_pings_after_the_last_stream_of_a_connection/1,
+    draining_exit_stops_waiting_for_a_silent_peer/1
+]).
+
+%%%-----------------------------------------------------------------------------
 %%% EXPORTS - HTTP/3
 %%%-----------------------------------------------------------------------------
 -export([
@@ -92,6 +120,7 @@ connection from `nhttpc:open/2`, for `nhttpc:request/2` and
     h3_owner_exit_stops_the_iterator/1,
     h3_request_timeout_stops_the_iterator/1,
     h3_response_before_the_end_keeps_sending/1,
+    h3_source_failure_after_the_response_is_logged/1,
     h3_second_request_while_an_upload_waits/1,
     h3_small_window_stops_the_iterator/1,
     h3_stream_with_a_source_is_refused/1
@@ -124,6 +153,16 @@ connection from `nhttpc:open/2`, for `nhttpc:request/2` and
 -define(H3_EARLY_PIECES, 64).
 -define(H3_REQUEST_CANCELLED, 16#010c).
 -define(PATTERN_PERIOD, 251).
+-define(H2_WINDOW, 65535).
+%% An iodata body above the window and under the send queue bound.
+-define(EARLY_IODATA, 120000).
+-define(EARLY_PIECES, 64).
+-define(EARLY_DEADLINE_MS, 1000).
+-define(EARLY_IDLE_MS, 200).
+%% The idle check of a connection runs every 5000 ms at least.
+-define(EARLY_IDLE_WAIT_MS, 6000).
+%% The longest wait of a draining connection for the ACK of its PING.
+-define(EXIT_BARRIER_MS, 5000).
 
 %%%-----------------------------------------------------------------------------
 %%% CT CALLBACKS
@@ -139,6 +178,8 @@ all() ->
         {group, stream},
         {group, errors},
         {group, reject},
+        {group, early_response},
+        {group, draining_exit},
         {group, h3}
     ].
 
@@ -162,7 +203,7 @@ groups() ->
             stream_on_an_open_connection,
             cancel_stops_the_iterator,
             owner_exit_stops_the_iterator,
-            response_before_the_end_of_the_body_stops_the_iterator,
+            response_before_the_end_of_the_body_keeps_the_iterator,
             connection_exit_stops_the_iterator,
             request_timeout_stops_the_iterator
         ]},
@@ -184,6 +225,26 @@ groups() ->
             invalid_body_on_an_http1_pool_is_rejected,
             oneshot_stream_rejects_a_body_that_is_not_iodata
         ]},
+        {early_response, [], [
+            iodata_body_outlives_its_response,
+            source_body_outlives_its_response,
+            body_outlives_its_response_on_an_open_connection,
+            reset_after_the_response_stops_the_iterator,
+            deadline_resets_a_body_that_outlives_its_response,
+            idle_check_waits_for_a_body_that_outlives_its_response,
+            goaway_waits_for_a_body_that_outlives_its_response,
+            source_failure_after_the_response_is_logged,
+            source_failure_before_the_response_is_not_logged,
+            source_failure_on_a_closed_socket_is_logged
+        ]},
+        {draining_exit, [parallel], [
+            draining_exit_pings_after_the_end_of_a_source,
+            draining_exit_pings_after_the_reset_of_a_failed_source,
+            draining_exit_pings_after_a_late_response,
+            draining_exit_pings_on_an_idle_connection,
+            draining_exit_pings_after_the_last_stream_of_a_connection,
+            draining_exit_stops_waiting_for_a_silent_peer
+        ]},
         {h3, [], [
             h3_file_source_arrives_with_its_length,
             h3_iterator_without_size_arrives_intact,
@@ -195,6 +256,7 @@ groups() ->
             h3_request_timeout_stops_the_iterator,
             h3_connection_exit_stops_the_iterator,
             h3_response_before_the_end_keeps_sending,
+            h3_source_failure_after_the_response_is_logged,
             h3_stream_with_a_source_is_refused
         ]}
     ].
@@ -454,17 +516,24 @@ owner_exit_stops_the_iterator(Config) ->
     ?assertEqual([Conn], nhttpc_h2_script_peer:connections(Peer)),
     stop(Peer, Sup).
 
-response_before_the_end_of_the_body_stops_the_iterator(Config) ->
+response_before_the_end_of_the_body_keeps_the_iterator(Config) ->
     {Peer, Sup, Conn} = start(pu_early, Config, #{}),
     Via = #{via => {pool, pu_early}},
+    Slots = pin_slot(pu_early),
     {ok, H} = nhttpc:stream(post(<<"/manual">>, {stream, gate(self(), fin)}), Via),
     Id = stream_id(Conn, 1),
-    FeederMRef = monitor(process, gate_reached()),
+    Feeder = gate_reached(),
+    FeederMRef = monitor(process, Feeder),
     ok = nhttpc_h2_script_peer:command(Conn, {headers, Id, [{<<":status">>, <<"200">>}], fin}),
     ?assertMatch({headers, 200, _}, event(H)),
     ?assertEqual({done, normal}, event(H)),
+    ?assertEqual(quiet, quiet(H)),
+    ?assert(is_process_alive(Feeder)),
+    Feeder ! go,
     ok = down(FeederMRef),
-    ok = wait_reset(Conn, Id),
+    ok = wait_until(fun() -> lists:member(Id, request_ends(Conn)) end),
+    ?assertEqual(#{}, maps:get(resets, peer_stats(Conn))),
+    ok = assert_only_pin(Slots),
     ?assertMatch({ok, #{status := 200}}, nhttpc:request(get_request(<<"/body/10">>), Via)),
     ?assertEqual([Conn], nhttpc_h2_script_peer:connections(Peer)),
     stop(Peer, Sup).
@@ -753,6 +822,341 @@ oneshot_stream_rejects_a_body_that_is_not_iodata(_Config) ->
     ).
 
 %%%-----------------------------------------------------------------------------
+%%% EARLY RESPONSE
+%%%-----------------------------------------------------------------------------
+
+%% An iodata body that the peer does not credit outlives its response, and
+%% the exit of its caller. Its stream keeps the slot until the END_STREAM
+%% leaves, and the credit slot ends where it started.
+iodata_body_outlives_its_response(Config) ->
+    {Peer, Sup, Conn} = start(pu_early_iodata, Config, #{credit => never}),
+    Slots = pin_slot(pu_early_iodata),
+    {Caller, MRef} = async(fun() ->
+        nhttpc:request(post(<<"/early">>, pattern(?EARLY_IODATA)), #{
+            via => {pool, pu_early_iodata}
+        })
+    end),
+    ?assertMatch({ok, #{status := 200}}, async_result(Caller, MRef)),
+    Id = stream_id(Conn, 1),
+    ?assertEqual(2, settled(fun() -> nhttpc_stream_slots:live(Slots) end)),
+    ok = nhttpc_h2_script_peer:command(Conn, {credit, eager}),
+    ok = wait_until(fun() -> lists:member(Id, request_ends(Conn)) end),
+    ?assertEqual(#{Id => ?EARLY_IODATA}, sent_by_client(Conn)),
+    ?assertEqual(#{}, maps:get(resets, peer_stats(Conn))),
+    ?assertEqual(?H2_WINDOW, settled(fun() -> nhttpc_stream_slots:credit(Slots) end)),
+    ok = assert_only_pin(Slots),
+    stop(Peer, Sup).
+
+%% `request/2` returns the response at once, and the source still runs to
+%% its end.
+source_body_outlives_its_response(Config) ->
+    {Peer, Sup, Conn} = start(pu_early_source, Config, #{}),
+    Slots = pin_slot(pu_early_source),
+    Body = {stream, repeat(?EARLY_PIECES, binary:copy(<<$e>>, ?PIECE))},
+    ?assertMatch(
+        {ok, #{status := 200}},
+        nhttpc:request(post(<<"/early">>, Body), #{via => {pool, pu_early_source}})
+    ),
+    Id = stream_id(Conn, 1),
+    ok = wait_until(fun() -> lists:member(Id, request_ends(Conn)) end),
+    ?assertEqual(#{Id => ?EARLY_PIECES * ?PIECE}, sent_by_client(Conn)),
+    ?assertEqual(#{}, maps:get(resets, peer_stats(Conn))),
+    ok = assert_only_pin(Slots),
+    stop(Peer, Sup).
+
+body_outlives_its_response_on_an_open_connection(Config) ->
+    {Peer, Port} = nhttpc_h2_script_peer:start(Config, #{}),
+    {ok, Connection} = nhttpc:open(#{host => <<"127.0.0.1">>, port => Port}, #{
+        versions => [http2], tls => #{verify => verify_none}
+    }),
+    Body = {stream, repeat(?EARLY_PIECES, binary:copy(<<$e>>, ?PIECE))},
+    ?assertMatch(
+        {ok, #{status := 200}},
+        nhttpc:request(post(<<"/early">>, Body), #{via => {conn, Connection}})
+    ),
+    {ok, [Conn]} = nhttpc_h2_script_peer:wait_connections(Peer, 1, ?WAIT_MS),
+    Id = stream_id(Conn, 1),
+    ok = wait_until(fun() -> lists:member(Id, request_ends(Conn)) end),
+    ?assertEqual(#{Id => ?EARLY_PIECES * ?PIECE}, sent_by_client(Conn)),
+    ?assertEqual(#{}, maps:get(resets, peer_stats(Conn))),
+    ok = nhttpc:close(Connection),
+    nhttpc_h2_script_peer:stop(Peer),
+    ok.
+
+%% RST_STREAM(NO_ERROR) after a complete response stops the source, and the
+%% client sends no reset of its own (RFC 9113 Section 8.1).
+reset_after_the_response_stops_the_iterator(Config) ->
+    {Peer, Sup, Conn} = start(pu_early_reset, Config, #{}),
+    Slots = pin_slot(pu_early_reset),
+    {ok, H} = nhttpc:stream(post(<<"/manual">>, {stream, gate(self(), fin)}), #{
+        via => {pool, pu_early_reset}
+    }),
+    Id = stream_id(Conn, 1),
+    Feeder = gate_reached(),
+    FeederMRef = monitor(process, Feeder),
+    ok = nhttpc_h2_script_peer:command(Conn, {headers, Id, [{<<":status">>, <<"200">>}], fin}),
+    ?assertMatch({headers, 200, _}, event(H)),
+    ?assertEqual({done, normal}, event(H)),
+    ?assertEqual(quiet, quiet(H)),
+    ?assert(is_process_alive(Feeder)),
+    ok = nhttpc_h2_script_peer:command(Conn, {rst_stream, Id, no_error}),
+    ok = down(FeederMRef),
+    ?assertEqual(#{}, maps:get(resets, peer_stats(Conn))),
+    ok = assert_only_pin(Slots),
+    stop(Peer, Sup).
+
+%% The response comes at once. The body that the peer does not credit
+%% keeps its stream until the request deadline, where the client resets it.
+deadline_resets_a_body_that_outlives_its_response(Config) ->
+    {Peer, Sup, Conn} = start(pu_early_deadline, Config, #{credit => never}),
+    Slots = pin_slot(pu_early_deadline),
+    Body = {stream, counted(counters:new(1, []), binary:copy(<<$d>>, ?PIECE))},
+    Start = erlang:monotonic_time(millisecond),
+    ?assertMatch(
+        {ok, #{status := 200}},
+        nhttpc:request(post(<<"/early">>, Body), #{
+            via => {pool, pu_early_deadline}, timeouts => #{request => ?EARLY_DEADLINE_MS}
+        })
+    ),
+    Id = stream_id(Conn, 1),
+    ok = wait_reset(Conn, Id),
+    ?assert(erlang:monotonic_time(millisecond) - Start >= ?EARLY_DEADLINE_MS),
+    ?assertEqual(#{Id => cancel}, maps:get(resets, peer_stats(Conn))),
+    ok = assert_only_pin(Slots),
+    stop(Peer, Sup).
+
+%% The idle check does not close a connection that still sends a body.
+idle_check_waits_for_a_body_that_outlives_its_response(Config) ->
+    {Peer, Port} = nhttpc_h2_script_peer:start(Config, #{credit => never}),
+    Sup = start_pool(pu_early_idle, Port, #{timeouts => #{idle => ?EARLY_IDLE_MS}}),
+    {ok, [Conn]} = nhttpc_h2_script_peer:wait_connections(Peer, 1, ?WAIT_MS),
+    [{ConnPid, _Slots}] = tuple_to_list(pool_connections(pu_early_idle)),
+    ?assertMatch(
+        {ok, #{status := 200}},
+        nhttpc:request(post(<<"/early">>, pattern(?EARLY_IODATA)), #{via => {pool, pu_early_idle}})
+    ),
+    Id = stream_id(Conn, 1),
+    MRef = monitor(process, ConnPid),
+    receive
+        {'DOWN', MRef, process, ConnPid, Reason} -> ct:fail({closed_with_a_body, Reason})
+    after ?EARLY_IDLE_WAIT_MS -> ok
+    end,
+    ok = nhttpc_h2_script_peer:command(Conn, {credit, eager}),
+    ok = wait_until(fun() -> lists:member(Id, request_ends(Conn)) end),
+    ?assertEqual(#{Id => ?EARLY_IODATA}, sent_by_client(Conn)),
+    true = demonitor(MRef, [flush]),
+    stop(Peer, Sup).
+
+%% A GOAWAY makes the connection drain. It exits after the body that
+%% outlives its response ends, not before.
+goaway_waits_for_a_body_that_outlives_its_response(Config) ->
+    {Peer, Sup, Conn} = start(pu_early_goaway, Config, #{credit => never}),
+    [{ConnPid, _Slots}] = tuple_to_list(pool_connections(pu_early_goaway)),
+    MRef = monitor(process, ConnPid),
+    ?assertMatch(
+        {ok, #{status := 200}},
+        nhttpc:request(post(<<"/early">>, pattern(?EARLY_IODATA)), #{
+            via => {pool, pu_early_goaway}
+        })
+    ),
+    Id = stream_id(Conn, 1),
+    ok = nhttpc_h2_script_peer:command(Conn, {goaway, Id, no_error, <<>>}),
+    ok = nhttpc_h2_script_peer:command(Conn, {ping, <<0:64>>}),
+    ok = wait_until(fun() -> maps:get(ping_acks, peer_stats(Conn)) >= 1 end),
+    ok = nhttpc_h2_script_peer:command(Conn, {credit, eager}),
+    ok = wait_until(fun() -> lists:member(Id, request_ends(Conn)) end),
+    ?assertEqual(#{Id => ?EARLY_IODATA}, sent_by_client(Conn)),
+    ok = down(MRef),
+    stop(Peer, Sup).
+
+%% The caller has the response when the source fails. The stream is reset,
+%% one warning reports the failure, and the connection goes on.
+source_failure_after_the_response_is_logged(Config) ->
+    ok = nhttpc_log_capture:attach(upload_failed_after_response),
+    try
+        {Peer, Port} = nhttpc_h2_script_peer:start(Config, #{}),
+        Sup = start_pool(pu_late_failure, Port, #{}),
+        {ok, [Conn]} = nhttpc_h2_script_peer:wait_connections(Peer, 1, ?WAIT_MS),
+        {ok, Connection} = nhttpc:open(#{host => <<"127.0.0.1">>, port => Port}, #{
+            versions => [http2], tls => #{verify => verify_none}
+        }),
+        {ok, [Conn, Opened]} = nhttpc_h2_script_peer:wait_connections(Peer, 2, ?WAIT_MS),
+        lists:foreach(
+            fun({Via, PeerConn, Last, Reason}) ->
+                Body = {stream, gate(self(), Last)},
+                ?assertMatch(
+                    {ok, #{status := 200}}, nhttpc:request(post(<<"/early">>, Body), #{via => Via})
+                ),
+                gate_reached() ! go,
+                Id = stream_id(PeerConn, 1),
+                ok = wait_reset(PeerConn, Id),
+                ?assertEqual(
+                    [
+                        #{
+                            event => upload_failed_after_response,
+                            level => warning,
+                            version => http2,
+                            stream_id => Id,
+                            peer => {{127, 0, 0, 1}, Port},
+                            reason => {body_error, {iterator, Reason}}
+                        }
+                    ],
+                    nhttpc_log_capture:reports(?WAIT_MS)
+                ),
+                ?assertMatch(
+                    {ok, #{status := 200}},
+                    nhttpc:request(get_request(<<"/body/10">>), #{via => Via})
+                )
+            end,
+            [
+                {{pool, pu_late_failure}, Conn, {error, boom}, boom},
+                {{conn, Connection}, Opened, {error, bang}, bang}
+            ]
+        ),
+        ok = nhttpc:close(Connection),
+        stop(Peer, Sup)
+    after
+        ok = nhttpc_log_capture:detach()
+    end.
+
+%% The caller gets the failure, so the log does not repeat it.
+source_failure_before_the_response_is_not_logged(Config) ->
+    ok = nhttpc_log_capture:attach(upload_failed_after_response),
+    try
+        {Peer, Sup, Conn} = start(pu_failure, Config, #{}),
+        ?assertEqual(
+            {error, {body_error, {iterator, boom}}},
+            nhttpc:request(post(<<"/manual">>, {stream, fun() -> {error, boom} end}), #{
+                via => {pool, pu_failure}
+            })
+        ),
+        ok = wait_reset(Conn, stream_id(Conn, 1)),
+        ?assertEqual([], nhttpc_log_capture:reports(0)),
+        stop(Peer, Sup)
+    after
+        ok = nhttpc_log_capture:detach()
+    end.
+
+%% A socket that closed first has no peer address. The report still goes out.
+source_failure_on_a_closed_socket_is_logged(_Config) ->
+    ok = nhttpc_log_capture:attach(upload_failed_after_response),
+    try
+        ok = nhttpc_upload:report_late_failure(
+            http2, 1, {error, closed}, {error, {body_error, {iterator, boom}}}
+        ),
+        ?assertMatch(
+            [#{peer := undefined, reason := {body_error, {iterator, boom}}}],
+            nhttpc_log_capture:reports(?WAIT_MS)
+        )
+    after
+        ok = nhttpc_log_capture:detach()
+    end.
+
+%%%-----------------------------------------------------------------------------
+%%% DRAINING EXIT
+%%%-----------------------------------------------------------------------------
+
+%% A close with unread input can drop what the peer did not read yet, so a
+%% draining connection sends one PING and exits after its ACK. These cases
+%% count the PINGs that the peer read.
+draining_exit_pings_after_the_end_of_a_source(Config) ->
+    Piece = binary:copy(<<$p>>, ?PIECE),
+    lists:foreach(
+        fun({Pool, Last, Octets}) ->
+            {Peer, Sup, Conn} = start(Pool, Config, #{}),
+            MRef = monitor_connection(Pool),
+            {ok, #{status := 200}} = nhttpc:request(
+                post(<<"/early">>, {stream, gate(self(), Last)}), #{via => {pool, Pool}}
+            ),
+            Feeder = gate_reached(),
+            Id = stream_id(Conn, 1),
+            ok = drain(Conn, Id),
+            Feeder ! go,
+            ok = down(MRef),
+            #{request_ends := Ends, data_octets := Sent, pings := Pings} = peer_stats(Conn),
+            ?assertEqual({[Id], Octets, 1}, {Ends, Sent, Pings}),
+            stop(Peer, Sup)
+        end,
+        [
+            {pu_drain_fin, fin, 0},
+            {pu_drain_piece, {ok, Piece, chunks([])}, ?PIECE}
+        ]
+    ).
+
+draining_exit_pings_after_the_reset_of_a_failed_source(Config) ->
+    {Peer, Sup, Conn} = start(pu_drain_failed, Config, #{}),
+    MRef = monitor_connection(pu_drain_failed),
+    {ok, #{status := 200}} = nhttpc:request(
+        post(<<"/early">>, {stream, gate(self(), {error, boom})}),
+        #{via => {pool, pu_drain_failed}}
+    ),
+    Feeder = gate_reached(),
+    Id = stream_id(Conn, 1),
+    ok = drain(Conn, Id),
+    Feeder ! go,
+    ok = down(MRef),
+    #{resets := Resets, pings := Pings} = peer_stats(Conn),
+    ?assertEqual({#{Id => cancel}, 1}, {Resets, Pings}),
+    stop(Peer, Sup).
+
+%% The END_STREAM leaves before the response comes, and the response ends
+%% the last request of the connection.
+draining_exit_pings_after_a_late_response(Config) ->
+    {Peer, Sup, Conn} = start(pu_drain_late, Config, #{}),
+    MRef = monitor_connection(pu_drain_late),
+    {Caller, CallerMRef} = async(fun() ->
+        nhttpc:request(post(<<"/manual">>, pattern(?PIECE)), #{via => {pool, pu_drain_late}})
+    end),
+    Id = stream_id(Conn, 1),
+    ok = drain(Conn, Id),
+    ok = nhttpc_h2_script_peer:command(Conn, {headers, Id, [{<<":status">>, <<"200">>}], fin}),
+    ?assertMatch({ok, #{status := 200}}, async_result(Caller, CallerMRef)),
+    ok = down(MRef),
+    ?assertEqual(1, maps:get(pings, peer_stats(Conn))),
+    stop(Peer, Sup).
+
+%% The GOAWAY finds a connection with no request.
+draining_exit_pings_on_an_idle_connection(Config) ->
+    {Peer, Sup, Conn} = start(pu_drain_idle, Config, #{}),
+    MRef = monitor_connection(pu_drain_idle),
+    {ok, #{status := 200}} = nhttpc:request(
+        post(<<"/body/0">>, {stream, chunks([pattern(?PIECE)])}), #{via => {pool, pu_drain_idle}}
+    ),
+    Id = stream_id(Conn, 1),
+    ok = nhttpc_h2_script_peer:command(Conn, {goaway, Id, no_error, <<>>}),
+    ok = down(MRef),
+    ?assertEqual(1, maps:get(pings, peer_stats(Conn))),
+    stop(Peer, Sup).
+
+draining_exit_pings_after_the_last_stream_of_a_connection(Config) ->
+    {Peer, Port} = nhttpc_h2_script_peer:start(Config, #{}),
+    Sup = start_pool(pu_drain_rotate, Port, #{max_streams_per_connection => 1}),
+    {ok, [Conn]} = nhttpc_h2_script_peer:wait_connections(Peer, 1, ?WAIT_MS),
+    MRef = monitor_connection(pu_drain_rotate),
+    ?assertMatch(
+        {ok, #{status := 200}},
+        nhttpc:request(get_request(<<"/body/10">>), #{via => {pool, pu_drain_rotate}})
+    ),
+    ok = down(MRef),
+    ?assertEqual(1, maps:get(pings, peer_stats(Conn))),
+    stop(Peer, Sup).
+
+%% A peer that never answers the PING does not keep the connection.
+draining_exit_stops_waiting_for_a_silent_peer(Config) ->
+    {Peer, Sup, Conn} = start(pu_drain_silent, Config, #{ignore_pings => true}),
+    MRef = monitor_connection(pu_drain_silent),
+    {ok, #{status := 200}} = nhttpc:request(
+        get_request(<<"/body/10">>), #{via => {pool, pu_drain_silent}}
+    ),
+    Id = stream_id(Conn, 1),
+    Start = erlang:monotonic_time(millisecond),
+    ok = nhttpc_h2_script_peer:command(Conn, {goaway, Id, no_error, <<>>}),
+    ok = down(MRef, 2 * ?EXIT_BARRIER_MS),
+    ?assert(erlang:monotonic_time(millisecond) - Start >= ?EXIT_BARRIER_MS),
+    ?assertEqual(1, maps:get(pings, peer_stats(Conn))),
+    stop(Peer, Sup).
+
+%%%-----------------------------------------------------------------------------
 %%% HTTP/3
 %%%-----------------------------------------------------------------------------
 
@@ -940,6 +1344,40 @@ h3_response_before_the_end_keeps_sending(Config) ->
     ok = assert_only_pin(Slots),
     stop_h3_peer(Peer, Sup).
 
+h3_source_failure_after_the_response_is_logged(Config) ->
+    ok = nhttpc_log_capture:attach(upload_failed_after_response),
+    try
+        {Peer, Sup} = start_h3_peer(pu_h3_late_failure, respond_early, #{}, Config),
+        Slots = pin_slot(pu_h3_late_failure),
+        ?assertMatch(
+            {ok, #{status := 200, body := <<"early">>}},
+            nhttpc:request(post(<<"/manual">>, {stream, gate(self(), {error, boom})}), #{
+                via => {pool, pu_h3_late_failure}
+            })
+        ),
+        gate_reached() ! go,
+        {request, StreamId, nofin} = peer_report(Peer, request),
+        ?assertEqual(
+            {stream_reset, StreamId, ?H3_REQUEST_CANCELLED}, peer_report(Peer, stream_reset)
+        ),
+        ?assertMatch(
+            [
+                #{
+                    level := warning,
+                    version := http3,
+                    stream_id := StreamId,
+                    peer := {{127, 0, 0, 1}, _Port},
+                    reason := {body_error, {iterator, boom}}
+                }
+            ],
+            nhttpc_log_capture:reports(?WAIT_MS)
+        ),
+        ok = assert_only_pin(Slots),
+        stop_h3_peer(Peer, Sup)
+    after
+        ok = nhttpc_log_capture:detach()
+    end.
+
 h3_stream_with_a_source_is_refused(Config) ->
     {Server, _Port, Sup} = start_h3(pu_h3_refuse_server, pu_h3_refuse, Config, #{}),
     Via = #{via => {pool, pu_h3_refuse}},
@@ -1000,7 +1438,7 @@ counted_chunks(Calls, Chunks) ->
 
 -doc "An iterator that tells the test which process runs it and waits for `go`.".
 -spec gate(pid(), Result) -> nhttpc:iterator() when
-    Result :: {ok, iodata(), nhttpc:iterator()} | fin.
+    Result :: {ok, iodata(), nhttpc:iterator()} | fin | {error, term()}.
 gate(Test, Result) ->
     fun() ->
         Test ! {gate, self()},
@@ -1081,6 +1519,19 @@ stop_http1(Server, Sup) ->
 pool_connections(Pool) ->
     nhttpc_registry:get_multiplexed_conns(registry(Pool)).
 
+-doc "Monitor the one connection of the pool.".
+-spec monitor_connection(atom()) -> reference().
+monitor_connection(Pool) ->
+    [{ConnPid, _Slots}] = tuple_to_list(pool_connections(Pool)),
+    monitor(process, ConnPid).
+
+-doc "Send a GOAWAY that keeps the streams up to `Id`, and wait until the client read it.".
+-spec drain(pid(), nhttp_lib:stream_id()) -> ok.
+drain(Conn, Id) ->
+    ok = nhttpc_h2_script_peer:command(Conn, {goaway, Id, no_error, <<>>}),
+    ok = nhttpc_h2_script_peer:command(Conn, {ping, <<0:64>>}),
+    wait_until(fun() -> maps:get(ping_acks, peer_stats(Conn)) >= 1 end).
+
 -doc "The connection processes under the connection supervisor of the pool.".
 -spec pool_members(atom()) -> [{pid(), term()}].
 pool_members(Pool) ->
@@ -1099,6 +1550,11 @@ registry(Pool) ->
 -spec peer_stats(pid()) -> nhttpc_h2_script_peer:stats().
 peer_stats(Conn) ->
     nhttpc_h2_script_peer:stats(Conn).
+
+-doc "The streams whose request END_STREAM reached the peer.".
+-spec request_ends(pid()) -> [nhttp_lib:stream_id()].
+request_ends(Conn) ->
+    maps:get(request_ends, peer_stats(Conn)).
 
 -doc "The request octets that the peer got on each stream.".
 -spec sent_by_client(pid()) -> #{nhttp_lib:stream_id() => non_neg_integer()}.
@@ -1173,9 +1629,13 @@ async_result(Pid, MRef) ->
 
 -spec down(reference()) -> ok.
 down(MRef) ->
+    down(MRef, ?WAIT_MS).
+
+-spec down(reference(), pos_integer()) -> ok.
+down(MRef, WaitMs) ->
     receive
         {'DOWN', MRef, process, _Pid, _Reason} -> ok
-    after ?WAIT_MS -> ct:fail("the process never exited")
+    after WaitMs -> ct:fail("the process never exited")
     end.
 
 %%%-----------------------------------------------------------------------------

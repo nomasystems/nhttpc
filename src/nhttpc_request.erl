@@ -1437,6 +1437,7 @@ credit_peer(Socket, H2Conn, StreamId, Window, Events) ->
 -spec do_h2_request(nhttp_sock:t(), nhttp_lib:request(), timeout(), pos_integer() | infinity) ->
     {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
 do_h2_request(Socket, Req, Timeout, MaxResponseSize) ->
+    Deadline = nhttpc_stream_send:h2_deadline(Timeout),
     H2Conn0 = nhttp_h2:new(client, nhttpc_h2:codec_settings()),
     Preface = nhttp_h2:preface(H2Conn0),
     Headers = nhttpc_h2:request_to_h2_headers(Req),
@@ -1452,7 +1453,7 @@ do_h2_request(Socket, Req, Timeout, MaxResponseSize) ->
             ),
         ok ?= nhttpc_h2:send_with_error(Socket, HeaderFrame),
         {ok, H2Conn4, Events} ?=
-            nhttpc_stream_send:send_h2_body(Socket, H2Conn3, StreamId, Body, Timeout),
+            nhttpc_stream_send:send_h2_body(Socket, H2Conn3, StreamId, Body, Timeout, Deadline),
         recv_h2_response(Socket, H2Conn4, StreamId, Timeout, MaxResponseSize, Events)
     end.
 
@@ -1783,9 +1784,17 @@ next_h3_chunk(Source, Exchange) ->
                 {ok, Exchange1} ?= cut_h3_frame(Exchange#h3_exchange{source = none}),
                 {wait, Exchange1}
             end;
-        {error, Reason} ->
-            {error, Reason, cancel_h3_request(Exchange)}
+        {error, _Reason} = Error ->
+            ok = report_late_h3_failure(Error, Exchange),
+            end_h3_exchange(Error, Exchange#h3_exchange{ctx = cancel_h3_request(Exchange)})
     end.
+
+-spec report_late_h3_failure({error, nhttpc_error:any_reason()}, #h3_exchange{}) -> ok.
+report_late_h3_failure(_Error, #h3_exchange{response = undefined}) ->
+    ok;
+report_late_h3_failure(Error, #h3_exchange{ctx = Ctx, stream_id = StreamId}) ->
+    #{addr := Addr, port := Port} = nquic_lib:ctx_peer(Ctx),
+    nhttpc_upload:report_late_failure(http3, StreamId, {ok, {Addr, Port}}, Error).
 
 -spec send_h3_rest(#h3_exchange{}) -> {ok, #h3_exchange{}} | h3_result(nhttp_lib:response()).
 send_h3_rest(#h3_exchange{rest = <<>>} = Exchange) ->
