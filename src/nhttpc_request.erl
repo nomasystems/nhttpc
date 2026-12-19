@@ -1437,6 +1437,7 @@ credit_peer(Socket, H2Conn, StreamId, Window, Events) ->
 -spec do_h2_request(nhttp_sock:t(), nhttp_lib:request(), timeout(), pos_integer() | infinity) ->
     {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
 do_h2_request(Socket, Req, Timeout, MaxResponseSize) ->
+    Deadline = nhttpc_stream_send:h2_deadline(Timeout),
     H2Conn0 = nhttp_h2:new(client, nhttpc_h2:codec_settings()),
     Preface = nhttp_h2:preface(H2Conn0),
     Headers = nhttpc_h2:request_to_h2_headers(Req),
@@ -1452,7 +1453,7 @@ do_h2_request(Socket, Req, Timeout, MaxResponseSize) ->
             ),
         ok ?= nhttpc_h2:send_with_error(Socket, HeaderFrame),
         {ok, H2Conn4, Events} ?=
-            nhttpc_stream_send:send_h2_body(Socket, H2Conn3, StreamId, Body, Timeout),
+            nhttpc_stream_send:send_h2_body(Socket, H2Conn3, StreamId, Body, Timeout, Deadline),
         recv_h2_response(Socket, H2Conn4, StreamId, Timeout, MaxResponseSize, Events)
     end.
 

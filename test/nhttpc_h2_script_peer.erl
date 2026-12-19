@@ -28,7 +28,8 @@ pause before the next one. Its input then waits in the kernel while it
 writes. A test that wants the TLS layer to read no further ahead sets the
 `ssl` environment key `internal_active_n` to 1 before it connects.
 
-With `ignore_pings`, the peer reads a PING and does not answer it.
+With `ignore_pings`, the peer reads a PING and does not answer it. With
+`settings_delay_ms`, it waits before it sends its SETTINGS.
 
 Every connection records what the client did: the streams it opened, the
 request octets it sent, in all and on each stream, the streams whose
@@ -93,7 +94,8 @@ GOAWAY with a chosen last stream id, and credits on read. This peer can.
     response_body => non_neg_integer(),
     after_first_response => [command()],
     slow_reader => boolean(),
-    ignore_pings => boolean()
+    ignore_pings => boolean(),
+    settings_delay_ms => non_neg_integer()
 }.
 
 -type stats() :: #{
@@ -308,6 +310,7 @@ conn(Sock, Opts) ->
     Settings = maps:merge(?DEFAULT_SETTINGS, maps:get(settings, Opts, #{})),
     H2 = nhttp_h2:new(server, Settings#{max_concurrent_streams => infinity}),
     {ok, SettingsFrame} = nhttp_h2_frame:settings(Settings),
+    ok = timer:sleep(maps:get(settings_delay_ms, Opts, 0)),
     ok = ssl:send(Sock, SettingsFrame),
     ok = ssl:setopts(Sock, [{active, active_n(Opts)}]),
     conn_loop(#conn{

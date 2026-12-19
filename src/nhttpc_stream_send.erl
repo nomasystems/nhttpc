@@ -27,10 +27,11 @@ request deadline ends the body first, and the response stands.
 
 -export([
     do_streaming_upload/5,
+    h2_deadline/1,
     h3_upload/2,
     next_h3_chunk/1,
     prepare_stream_source/2,
-    send_h2_body/5
+    send_h2_body/6
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -342,6 +343,7 @@ through the codec send queue, then the response.
 ) ->
     {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
 do_h2_streaming_upload(Socket, Req, Iterator, Size, Opts, Timeout) ->
+    Deadline = h2_deadline(Timeout),
     H2Conn0 = nhttp_h2:new(client, nhttpc_h2:codec_settings()),
     Preface = nhttp_h2:preface(H2Conn0),
     Headers = request_to_h2_headers_with_size(Req, Size),
@@ -355,7 +357,7 @@ do_h2_streaming_upload(Socket, Req, Iterator, Size, Opts, Timeout) ->
                 nhttp_h2:send_headers(H2Conn2, StreamId, Headers, nofin)
             ),
         ok ?= nhttpc_h2:send_with_error(Socket, HeaderFrame),
-        Upload = new_h2_upload(Socket, H2Conn3, StreamId, Timeout, ProgressCb, Size),
+        Upload = new_h2_upload(Socket, H2Conn3, StreamId, Timeout, Deadline, ProgressCb, Size),
         {ok, FinalH2Conn, Events} ?= stream_h2_upload_data(Iterator, Upload),
         recv_h2_response(Socket, FinalH2Conn, StreamId, Timeout, Events)
     end.
@@ -612,6 +614,11 @@ drain_h2_queue(#h2_upload{h2_conn = H2Conn, stream_id = StreamId, state = State}
 finish_h2_upload(#h2_upload{h2_conn = H2Conn, events = Events}) ->
     {ok, H2Conn, lists:reverse(Events)}.
 
+-doc """
+The request deadline of a oneshot HTTP/2 request, in monotonic
+milliseconds. A caller takes it before the SETTINGS exchange, so the wait
+for the SETTINGS of the peer counts.
+""".
 -spec h2_deadline(timeout()) -> integer() | infinity.
 h2_deadline(infinity) -> infinity;
 h2_deadline(Timeout) -> erlang:monotonic_time(millisecond) + Timeout.
@@ -668,16 +675,17 @@ h2_response_end(fin) -> answered.
     nhttp_h2:conn(),
     nhttp_lib:stream_id(),
     timeout(),
+    integer() | infinity,
     on_upload_progress_callback() | undefined,
     non_neg_integer() | unknown
 ) -> #h2_upload{}.
-new_h2_upload(Socket, H2Conn, StreamId, Timeout, ProgressCb, Total) ->
+new_h2_upload(Socket, H2Conn, StreamId, Timeout, Deadline, ProgressCb, Total) ->
     #h2_upload{
         socket = Socket,
         h2_conn = H2Conn,
         stream_id = StreamId,
         timeout = Timeout,
-        deadline = h2_deadline(Timeout),
+        deadline = Deadline,
         slice = nhttpc_h2:max_send_buffer(),
         progress_cb = ProgressCb,
         total = Total
@@ -804,16 +812,24 @@ Send a body the caller holds in memory on an open stream, and read the
 socket until every octet is on the wire. An empty body sends nothing,
 because the HEADERS frame of such a request carries END_STREAM. The
 result carries the response events the peer sent meanwhile, for the
-response loop to continue with.
+response loop to continue with. `Timeout` bounds each read before the
+response, and `Deadline` bounds a body that outlives it.
 """.
--spec send_h2_body(nhttp_sock:t(), nhttp_h2:conn(), nhttp_lib:stream_id(), iodata(), timeout()) ->
+-spec send_h2_body(
+    nhttp_sock:t(),
+    nhttp_h2:conn(),
+    nhttp_lib:stream_id(),
+    iodata(),
+    timeout(),
+    integer() | infinity
+) ->
     {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
-send_h2_body(Socket, H2Conn, StreamId, Body, Timeout) ->
+send_h2_body(Socket, H2Conn, StreamId, Body, Timeout, Deadline) ->
     case iolist_size(Body) of
         0 ->
             {ok, H2Conn, []};
         Size ->
-            Upload = new_h2_upload(Socket, H2Conn, StreamId, Timeout, undefined, Size),
+            Upload = new_h2_upload(Socket, H2Conn, StreamId, Timeout, Deadline, undefined, Size),
             maybe
                 {ok, Upload1} ?= offer_h2_data(Body, Size, fin, Upload),
                 drain_h2_queue(Upload1)

@@ -56,6 +56,10 @@
 -define(EARLY_BODY, 1048576).
 -define(EARLY_FAILING_CHUNKS, 128).
 -define(EARLY_DEADLINE_MS, 1000).
+%% The SETTINGS of the peer take most of the request deadline.
+-define(SETTINGS_DEADLINE_MS, 2000).
+-define(SETTINGS_DELAY_MS, 1500).
+-define(SETTINGS_LATE_MS, 3000).
 -define(EARLY_LONG_TIMEOUT_MS, 60000).
 -define(SLOW_INTERNAL_ACTIVE_N, 1).
 
@@ -104,6 +108,7 @@
     h2_stream_upload_timeout_purges_and_is_retryable/1,
     h2_oneshot_early_response_finishes_the_body/1,
     h2_oneshot_early_response_returns_at_the_deadline/1,
+    h2_oneshot_deadline_counts_the_settings_exchange/1,
     h2_oneshot_early_response_survives_a_close/1,
     h2_oneshot_source_error_after_early_response/1,
     h2_oneshot_source_error_reaches_a_slow_reader/1,
@@ -195,6 +200,7 @@ groups() ->
         {h2_early_response, [], [
             h2_oneshot_early_response_finishes_the_body,
             h2_oneshot_early_response_returns_at_the_deadline,
+            h2_oneshot_deadline_counts_the_settings_exchange,
             h2_oneshot_early_response_survives_a_close,
             h2_oneshot_source_error_after_early_response,
             h2_oneshot_source_error_reaches_a_slow_reader,
@@ -994,6 +1000,32 @@ h2_oneshot_early_response_returns_at_the_deadline(Config) ->
             #{body_from => {iter, counted_iterator(counters:new(1, []))}}
         ]
     ).
+
+%% The wait for the SETTINGS of the peer is part of the request deadline.
+%% The body outlives its response and gets no credit, so the call ends at
+%% that deadline. The three callers of the HTTP/2 upload loop run at once.
+h2_oneshot_deadline_counts_the_settings_exchange(Config) ->
+    {Peer, Port} = nhttpc_h2_script_peer:start(Config, #{
+        credit => never, settings_delay_ms => ?SETTINGS_DELAY_MS
+    }),
+    Url = tls_url(Port, <<"/early">>),
+    Body = rand:bytes(?EARLY_BODY),
+    Source = {iter, counted_iterator(counters:new(1, []))},
+    Calls = [
+        fun() -> early_post(Url, #{body => Body}, ?SETTINGS_DEADLINE_MS) end,
+        fun() -> early_post(Url, #{body_from => Source}, ?SETTINGS_DEADLINE_MS) end,
+        fun() -> early_stream(Url, Body, ?SETTINGS_DEADLINE_MS) end
+    ],
+    try
+        Running = [spawn_monitor(fun() -> exit({result, timed(Call)}) end) || Call <- Calls],
+        Results = [await_upload(Caller) || Caller <- Running],
+        ct:pal("elapsed ms and result of each caller: ~p", [Results]),
+        [?assertMatch({_Elapsed, {ok, #{status := 200}}}, Result) || Result <- Results],
+        ?assertEqual([], [Late || {Late, _} <- Results, Late >= ?SETTINGS_LATE_MS]),
+        ?assertEqual([], [Soon || {Soon, _} <- Results, Soon < ?SETTINGS_DEADLINE_MS])
+    after
+        nhttpc_h2_script_peer:stop(Peer)
+    end.
 
 %% The peer answers, credits nothing, and closes the connection. The close
 %% ends the wait for the body, and the answer is still the response.
@@ -1830,6 +1862,30 @@ early_post(Url, Extra, Timeout) ->
         maps:remove(body, Extra)
     ),
     nhttpc:post(Url, maps:get(body, Extra, <<>>), Opts).
+
+%% `nhttpc:stream/2` on a connection of its own, up to the last event.
+early_stream(Url, Body, Timeout) ->
+    {ok, Req} = nhttpc:url(post, Url),
+    {ok, Handle} = nhttpc:stream(Req#{body => Body}, #{
+        tls => #{verify => verify_none},
+        versions => [http2],
+        timeouts => #{request => Timeout}
+    }),
+    {headers, Status, _Headers} = stream_event(Handle),
+    {done, normal} = stream_event(Handle),
+    {ok, #{status => Status}}.
+
+stream_event(Handle) ->
+    receive
+        {nhttpc, Handle, Event} -> Event
+    after ?PEER_WAIT_MS ->
+        ct:fail("no stream event")
+    end.
+
+timed(Call) ->
+    Start = erlang:monotonic_time(millisecond),
+    Result = Call(),
+    {erlang:monotonic_time(millisecond) - Start, Result}.
 
 status_200() ->
     [{<<":status">>, <<"200">>}].
