@@ -300,7 +300,9 @@ connect.
   server. When both connects fail, the caller gets the error of the
   last one. A request gets the request time that the first connect
   left.
-- `open/2`: the connection is HTTP/2 or HTTP/1.1.
+- `open/2`: a failed connect opens the connection over the other
+  transport. When both connects fail, the caller gets the error of the
+  last one.
 - A pool that lists a TCP version before `http3`: when one connection
   fails before it is ready, every later connection of the pool uses
   TCP, for the life of the pool.
@@ -1802,14 +1804,18 @@ do_open(#{host := Host, port := Port}, Opts) ->
         connect_timeout => nhttpc_opts:timeout(connect, Opts),
         protocols => Versions
     },
-    case lists:member(http3, Versions) of
-        true ->
-            Tls = nhttpc_opts:tls(Opts),
+    Tls = nhttpc_opts:tls(Opts),
+    case nhttpc_opts:transports(Opts) of
+        [quic | _] ->
             Result = open_connection(nhttpc_h3_conn, maybe_add_tls(ConnOpts, Tls)),
             open_after_quic(Result, ConnOpts#{protocols => Versions -- [http3]}, Tls);
-        false ->
+        [tcp, quic] ->
+            TcpOpts = ConnOpts#{transport => ssl, protocols => Versions -- [http3]},
+            Result = open_connection(nhttpc_conn, maybe_add_tls(TcpOpts, Tls)),
+            open_after_tcp(Result, ConnOpts, Tls);
+        [tcp] ->
             TcpOpts = ConnOpts#{transport => Transport},
-            open_connection(nhttpc_conn, maybe_add_tls(TcpOpts, nhttpc_opts:tls(Opts)))
+            open_connection(nhttpc_conn, maybe_add_tls(TcpOpts, Tls))
     end.
 
 -doc """
@@ -1827,6 +1833,20 @@ open_after_quic({error, _} = Error, #{protocols := []}, _Tls) ->
     Error;
 open_after_quic({error, _}, TcpOpts, Tls) ->
     open_connection(nhttpc_conn, maybe_add_tls(TcpOpts#{transport => ssl}, Tls)).
+
+-doc """
+Open an HTTP/3 connection when the TCP connect fails and `versions`
+hold `http3` after a TCP version (RFC 9114 Section 3.1). When the QUIC
+connect fails too, the caller gets its error.
+""".
+-spec open_after_tcp(
+    {ok, connection()} | {error, nhttpc:error() | term()}, map(), map() | undefined
+) ->
+    {ok, connection()} | {error, nhttpc:error() | term()}.
+open_after_tcp({ok, _} = Ok, _QuicOpts, _Tls) ->
+    Ok;
+open_after_tcp({error, _}, QuicOpts, Tls) ->
+    open_connection(nhttpc_h3_conn, maybe_add_tls(QuicOpts, Tls)).
 
 -doc """
 Start a connection process of `Module` and wait until it is ready. The

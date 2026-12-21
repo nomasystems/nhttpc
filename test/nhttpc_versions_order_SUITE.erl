@@ -30,7 +30,11 @@ request.
     oneshot_failure_after_the_tcp_connect_is_not_replayed/1,
     oneshot_failed_fallback_returns_the_last_error/1,
     stream_tcp_first_uses_tcp/1,
-    stream_tcp_first_falls_back_to_quic/1
+    stream_tcp_first_falls_back_to_quic/1,
+    open_tcp_first_uses_tcp/1,
+    open_tcp_first_falls_back_to_quic/1,
+    open_quic_first_falls_back_to_tcp/1,
+    open_failed_fallback_returns_the_last_error/1
 ]).
 
 -define(WAIT_MS, 10000).
@@ -44,7 +48,11 @@ all() ->
         oneshot_failure_after_the_tcp_connect_is_not_replayed,
         oneshot_failed_fallback_returns_the_last_error,
         stream_tcp_first_uses_tcp,
-        stream_tcp_first_falls_back_to_quic
+        stream_tcp_first_falls_back_to_quic,
+        open_tcp_first_uses_tcp,
+        open_tcp_first_falls_back_to_quic,
+        open_quic_first_falls_back_to_tcp,
+        open_failed_fallback_returns_the_last_error
     ].
 
 init_per_suite(Config) ->
@@ -131,6 +139,39 @@ stream_tcp_first_falls_back_to_quic(Config) ->
     ok = stop_server(Server).
 
 %%%-----------------------------------------------------------------------------
+%%% OPEN
+%%%-----------------------------------------------------------------------------
+
+open_tcp_first_uses_tcp(Config) ->
+    Port = ?config(port, Config),
+    Server = start_server(Port, [http1_1, http2, http3], Config),
+    ?assertEqual({ok, http2}, open_version(Port, [http2, http3], Config)),
+    ok = stop_server(Server).
+
+open_tcp_first_falls_back_to_quic(Config) ->
+    Port = ?config(port, Config),
+    Server = start_server(Port, [http3], Config),
+    ?assertEqual({ok, http3}, open_version(Port, [http2, http3], Config)),
+    ok = stop_server(Server).
+
+open_quic_first_falls_back_to_tcp(Config) ->
+    Port = ?config(port, Config),
+    Server = start_server(Port, [http1_1, http2], Config),
+    ?assertEqual({ok, http2}, open_version(Port, [http3, http2], Config)),
+    ok = stop_server(Server).
+
+open_failed_fallback_returns_the_last_error(Config) ->
+    Port = ?config(port, Config),
+    {ok, Udp} = gen_udp:open(Port, [binary, {active, false}]),
+    TcpFirst = open_version(Port, [http2, http3], Config),
+    QuicFirst = open_version(Port, [http3, http2], Config),
+    ?assertMatch({error, {connect_error, _}}, TcpFirst),
+    ?assertNotEqual(econnrefused, connect_reason(TcpFirst)),
+    ?assertMatch({error, {connect_error, _}}, QuicFirst),
+    ?assertEqual(econnrefused, connect_reason(QuicFirst)),
+    ok = gen_udp:close(Udp).
+
+%%%-----------------------------------------------------------------------------
 %%% HELPERS
 %%%-----------------------------------------------------------------------------
 
@@ -169,6 +210,16 @@ client_opts(Versions, Config) ->
 
 url(Port, Path) ->
     <<"https://127.0.0.1:", (integer_to_binary(Port))/binary, Path/binary>>.
+
+open_version(Port, Versions, Config) ->
+    Target = #{host => <<"127.0.0.1">>, port => Port},
+    case nhttpc:open(Target, client_opts(Versions, Config)) of
+        {ok, #{version := Version} = Conn} ->
+            ok = nhttpc:close(Conn),
+            {ok, Version};
+        {error, _} = Error ->
+            Error
+    end.
 
 get_version(Port, Versions, Config) ->
     case nhttpc:get(url(Port, <<"/alt-svc">>), client_opts(Versions, Config)) of
