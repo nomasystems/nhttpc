@@ -297,8 +297,29 @@ Section 3.1). The fallback first costs the QUIC connect timeout,
   connect left. A failure after the QUIC connect does not fall back,
   because the request can have reached the server.
 - `open/2`: the connection is HTTP/2 or HTTP/1.1.
-- A pool: when one connection fails before it is ready, every later
-  connection of the pool uses TCP, for the life of the pool.
+- A pool that lists a TCP version before `http3`: when one connection
+  fails before it is ready, every later connection of the pool uses
+  TCP, for the life of the pool.
+
+A pool whose `versions` puts `http3` first, with a TCP version after it,
+discovers HTTP/3 (RFC 9114 Section 3.1.1). Its first connection uses
+TCP. The pool reads the `Alt-Svc` field of each response (RFC 7838). It
+opens its next connections over QUIC while the origin advertises an `h3`
+alternative on the origin host. An origin that does not serve HTTP/3
+then costs no QUIC connect timeout.
+
+- The alternative can be on another port. `:authority` and the
+  certificate check keep the origin host and port. Each request on such
+  a connection carries `Alt-Used`.
+- Only new connections use the alternative. A full pool stays on TCP
+  until it grows or replaces a connection.
+- `ma` minus `Age` bounds the alternative. `clear`, or a value with no
+  `h3` alternative on the origin host, ends it. An open connection
+  stays open.
+- A failed QUIC connect, or a 421 response on QUIC, sends the pool to
+  TCP for its life.
+- `oneshot` and `open/2` keep no state between requests and do not
+  discover. With `http3` and a TCP version they try QUIC first.
 
 ## WebSocket
 

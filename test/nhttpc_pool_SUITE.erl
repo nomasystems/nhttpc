@@ -4503,6 +4503,8 @@ pool_h3_hostname_mismatch_fails(Config) ->
         {error, {timeout, checkout}}, h3_get_on_new_pool(test_h3_pool_mismatch, Port, Opts)
     ).
 
+%% A pool that lists a TCP version before `http3` tries QUIC first, with no
+%% `Alt-Svc`, and falls back to TCP when the origin serves no HTTP/3.
 pool_h3_falls_back_to_tcp(Config) ->
     {ok, Server} = nhttp:start_link(pool_h2_only_server, #{
         port => 0,
@@ -4519,7 +4521,7 @@ pool_h3_falls_back_to_tcp(Config) ->
     {ok, PoolSup} = nhttpc_pool_sup:start_link(PoolRef, #{
         host => <<"127.0.0.1">>,
         port => Port,
-        versions => [http3, http2],
+        versions => [http2, http3],
         tls => #{cacertfile => test_ca_file()},
         size => 2,
         max_overflow => 0,
@@ -4527,7 +4529,7 @@ pool_h3_falls_back_to_tcp(Config) ->
     }),
     unlink(PoolSup),
     Get = fun() ->
-        nhttpc:get(url(Port, <<"/echo">>), #{via => {pool, PoolRef}, versions => [http3, http2]})
+        nhttpc:get(url(Port, <<"/echo">>), #{via => {pool, PoolRef}, versions => [http2, http3]})
     end,
     ?assertMatch({ok, #{status := 200}}, Get()),
     ?assertMatch({ok, #{status := 200}}, Get()),

@@ -154,6 +154,42 @@ The `[nhttpc, connection, credit]` event reports both inputs
 continuously. A pool whose `size + max_overflow` is below that product
 cannot reach the offered rate.
 
+## HTTP/3 Discovery
+
+A pool whose `versions` puts `http3` first, with a TCP version after it,
+learns HTTP/3 from the `Alt-Svc` response field (RFC 7838, RFC 9114
+Section 3.1.1). Its first connection uses TCP.
+
+The manager holds the cache of the one origin of the pool. The cache
+has three states:
+
+- No alternative. The next connection uses TCP.
+- An `h3` alternative on the origin host, with a port and a deadline.
+  Before the deadline, the next connection is an `nhttpc_h3_conn` that
+  connects to that port. `:authority` keeps the origin, and each request
+  carries `Alt-Used`.
+- `quic_failed`. Every later connection uses TCP, for the life of the
+  pool.
+
+Each connection reads the field with `nhttpc_alt_svc`. It casts
+`alt_svc` to the manager before the caller sees the response, when the
+value changes and when half its freshness passed. The manager reads the
+deadline when a connection starts, so no timer runs. Only new
+connections use the alternative. An open connection stays open when the
+alternative ends.
+
+Two events set `quic_failed`:
+
+- A QUIC connection fails before it is ready. The manager records each
+  pending QUIC connection, so a failed TCP connect changes nothing.
+- A response with status 421 arrives on QUIC (RFC 7838 Section 6). That
+  connection sets its stream cap to zero and drains, so no request
+  reaches it after the 421. The replacement uses TCP.
+
+A pool that lists a TCP version before `http3` tries QUIC first, without
+discovery. After its first failed QUIC connect, it opens `nhttpc_conn`
+connections for the rest of its life.
+
 ## Architecture
 
 The pool gen_server handles:
@@ -199,6 +235,7 @@ touching the manager.
 ).
 
 -export([
+    alt_svc/2,
     checkin/2,
     checkin_fast/2,
     checkout/2,
@@ -333,7 +370,10 @@ touching the manager.
     occupancy_reported_waiters = 0 :: non_neg_integer(),
 
     conn_mod :: nhttpc_conn | nhttpc_h3_conn,
-    tcp_fallback :: map() | undefined
+    tcp_fallback :: map() | undefined,
+
+    discovery = off :: off | {nhttpc_alt_svc:cache(), QuicConnOpts :: map()},
+    pending_quic = #{} :: #{pid() => true}
 }).
 
 -doc """
@@ -345,6 +385,15 @@ info and the rank that put it ahead. The fold starts from `none`.
 %%%-----------------------------------------------------------------------------
 %% API
 %%%-----------------------------------------------------------------------------
+-doc """
+Report what a connection of a pool with discovery learned from the
+`Alt-Svc` field of a response: a new alternative, the end of the
+alternative, or a 421 response on QUIC. See `nhttpc_alt_svc`.
+""".
+-spec alt_svc(pid(), nhttpc_alt_svc:event()) -> ok.
+alt_svc(MgrPid, Event) ->
+    gen_server:cast(MgrPid, {alt_svc, Event}).
+
 -spec checkin(pid() | atom(), pid()) -> ok.
 checkin(MgrRef, ConnPid) ->
     gen_server:cast(MgrRef, {checkin, ConnPid}).
@@ -655,6 +704,8 @@ handle_call(_Request, _From, State) ->
     {reply, {error, unknown_call}, State}.
 
 -spec handle_cast(term(), #state{}) -> {noreply, #state{}}.
+handle_cast({alt_svc, Event}, State) ->
+    {noreply, handle_alt_svc(Event, State)};
 handle_cast({checkin, ConnPid}, State) ->
     {noreply, do_checkin(ConnPid, State)};
 handle_cast({connection_ready, ConnPid, Protocol, _MaxStreams}, State) ->
@@ -808,9 +859,10 @@ init({Ref, Tab, Opts}) ->
         checkout_timeout = CheckoutTimeout,
         stream_selection = Selection,
         conn_target = ConnTarget,
-        conn_opts = ConnOptsWithEts,
+        conn_opts = first_conn_opts(Opts, ConnOptsWithEts),
         conn_mod = nhttpc_pool_conn_sup:conn_module(Opts),
         tcp_fallback = tcp_fallback(Opts, ConnOptsWithEts),
+        discovery = discovery(Opts, ConnOptsWithEts),
         connections = #{},
         pending_conns = #{},
         idle_h1_conns = #{},
@@ -1334,23 +1386,40 @@ fold_multiplexed_candidates(#state{connections = Conns}, Skip, Pick) ->
     end.
 
 -doc """
-Open every later connection of the pool over TCP after a connection
-fails before it is ready, when the pool also holds a TCP version
-(RFC 9114 Section 3.1). Only HTTP/3 connections start before this
-runs, so the failed connection was a QUIC connect or HTTP/3 setup. The
-choice holds for the life of the pool: a pool does not pay the QUIC
-connect timeout again on each growth.
+Open every later connection of the pool over TCP after a QUIC connect or
+HTTP/3 setup fails before the connection is ready, when the pool also
+holds a TCP version (RFC 9114 Section 3.1). A pool that discovers marks
+its cache `quic_failed`. A pool that tries QUIC first switches its
+connection module and options. The choice holds for the life of the
+pool: a pool does not pay the QUIC connect timeout again on each
+growth. A pending TCP connection that fails changes nothing here.
 """.
--spec fall_back_to_tcp(term(), #state{}) -> #state{}.
-fall_back_to_tcp(_Reason, #state{tcp_fallback = undefined} = State) ->
-    State;
-fall_back_to_tcp(Reason, #state{tcp_fallback = TcpOpts} = State) ->
-    case exit_kind(Reason) of
-        failure ->
-            State#state{conn_mod = nhttpc_conn, conn_opts = TcpOpts, tcp_fallback = undefined};
-        clean ->
-            State
+-spec fall_back_to_tcp(pid(), term(), #state{}) -> #state{}.
+fall_back_to_tcp(ConnPid, Reason, #state{pending_quic = PendingQuic} = State) ->
+    case {maps:take(ConnPid, PendingQuic), exit_kind(Reason)} of
+        {{true, Rest}, failure} -> quic_failed(State#state{pending_quic = Rest});
+        {{true, Rest}, clean} -> State#state{pending_quic = Rest};
+        {error, _Kind} -> State
     end.
+
+-doc """
+Record an event from the `Alt-Svc` field of a response in the cache of a
+pool that discovers. The cache reads the deadline of an alternative when
+the next connection starts, so no timer runs.
+""".
+-spec handle_alt_svc(nhttpc_alt_svc:event(), #state{}) -> #state{}.
+handle_alt_svc(_Event, #state{discovery = off} = State) ->
+    State;
+handle_alt_svc(Event, #state{discovery = {Cache, QuicConnOpts}} = State) ->
+    State#state{discovery = {nhttpc_alt_svc:update(Event, Cache), QuicConnOpts}}.
+
+-spec quic_failed(#state{}) -> #state{}.
+quic_failed(#state{discovery = off, tcp_fallback = undefined} = State) ->
+    State;
+quic_failed(#state{discovery = off, tcp_fallback = TcpOpts} = State) ->
+    State#state{conn_mod = nhttpc_conn, conn_opts = TcpOpts, tcp_fallback = undefined};
+quic_failed(#state{} = State) ->
+    handle_alt_svc(quic_failed, State).
 
 -doc """
 Drop a connection that died before it reported a protocol. The monitor
@@ -1365,7 +1434,7 @@ forget_pending(ConnPid, Reason, #state{pending_conns = Pending} = State) ->
             State;
         {{MonRef, _Slots}, Rest} ->
             erlang:demonitor(MonRef, [flush]),
-            State1 = fall_back_to_tcp(Reason, State),
+            State1 = fall_back_to_tcp(ConnPid, Reason, State),
             NewState = record_exit(Reason, State1#state{
                 pending_conns = Rest,
                 monitor_to_pid = maps:remove(MonRef, State#state.monitor_to_pid)
@@ -1495,6 +1564,7 @@ handle_connection_ready(
             NewState = State#state{
                 connections = Conns#{ConnPid => Info},
                 pending_conns = Pending,
+                pending_quic = maps:remove(ConnPid, State#state.pending_quic),
                 idle_h1_conns = NewIdleH1,
                 total_created = State#state.total_created + 1,
                 monitor_to_pid = (State#state.monitor_to_pid)#{MonRef => ConnPid},
@@ -1757,9 +1827,24 @@ serving_count(#state{connections = Conns, pending_conns = Pending}) ->
     ),
     Serving + maps:size(Pending).
 
--spec start_connection(#state{}, nhttpc_conn:conn_opts()) ->
+-doc """
+The module and the options of the next connection. A pool that discovers
+opens it over QUIC while a fresh alternative is in its cache, and over
+TCP otherwise. The QUIC connection connects to the port of the
+alternative and keeps the origin in `:authority`.
+""".
+-spec next_connection(#state{}) -> {nhttpc_conn | nhttpc_h3_conn, map()}.
+next_connection(#state{discovery = off, conn_mod = ConnMod, conn_opts = ConnOpts}) ->
+    {ConnMod, ConnOpts};
+next_connection(#state{discovery = {Cache, QuicConnOpts}} = State) ->
+    case nhttpc_alt_svc:pick(Cache, erlang:monotonic_time(millisecond)) of
+        {quic, Port} -> {nhttpc_h3_conn, QuicConnOpts#{connect_port => Port}};
+        tcp -> {State#state.conn_mod, State#state.conn_opts}
+    end.
+
+-spec start_connection(#state{}, nhttpc_conn | nhttpc_h3_conn, map()) ->
     {ok, pid()} | {error, nhttpc_error:any_reason()}.
-start_connection(#state{conn_sup = ConnSup, conn_mod = ConnMod}, ConnOpts) ->
+start_connection(#state{conn_sup = ConnSup}, ConnMod, ConnOpts) ->
     nhttpc_pool_conn_sup:start_connection(ConnSup, ConnMod, ConnOpts).
 
 -spec start_connections(integer(), #state{}) -> #state{}.
@@ -1789,14 +1874,16 @@ connection options, so that the manager and the connection process share
 one array from the first request onward.
 """.
 -spec start_tracked_connection(#state{}) -> {ok, #state{}} | {error, nhttpc_error:any_reason()}.
-start_tracked_connection(#state{conn_opts = ConnOpts} = State) ->
+start_tracked_connection(State) ->
+    {ConnMod, ConnOpts} = next_connection(State),
     Slots = nhttpc_stream_slots:new(),
-    case start_connection(State, ConnOpts#{stream_slots => Slots}) of
+    case start_connection(State, ConnMod, ConnOpts#{stream_slots => Slots}) of
         {ok, ConnPid} ->
             MonRef = erlang:monitor(process, ConnPid),
             {ok, State#state{
                 pending_conns = (State#state.pending_conns)#{ConnPid => {MonRef, Slots}},
-                monitor_to_pid = (State#state.monitor_to_pid)#{MonRef => ConnPid}
+                monitor_to_pid = (State#state.monitor_to_pid)#{MonRef => ConnPid},
+                pending_quic = track_quic(ConnMod, ConnPid, State#state.pending_quic)
             }};
         {error, _} = Error ->
             Error
@@ -1818,6 +1905,14 @@ when
 take_pending(ConnPid, Pending) ->
     {{MonRef, Slots}, Rest} = maps:take(ConnPid, Pending),
     {MonRef, Slots, Rest}.
+
+-doc """
+Add a pending QUIC connection to the set whose connect failure sends the
+pool to TCP.
+""".
+-spec track_quic(nhttpc_conn | nhttpc_h3_conn, pid(), #{pid() => true}) -> #{pid() => true}.
+track_quic(nhttpc_h3_conn, ConnPid, PendingQuic) -> PendingQuic#{ConnPid => true};
+track_quic(nhttpc_conn, _ConnPid, PendingQuic) -> PendingQuic.
 
 -doc """
 Open enough connections to reach `conn_target`. Connections that are
@@ -2103,21 +2198,51 @@ dispatch_module(Opts) ->
     end.
 
 -doc """
+The discovery state of a new pool: no alternative yet, with the
+connection options of the QUIC connections that a fresh alternative
+opens. `off` for a pool that does not discover.
+""".
+-spec discovery(nhttpc:pool_opts(), map()) -> off | {nhttpc_alt_svc:cache(), map()}.
+discovery(Opts, ConnOpts) ->
+    case nhttpc_opts:h3_discovery(Opts) of
+        true -> {no_alternative, ConnOpts#{alt_svc => true}};
+        false -> off
+    end.
+
+-doc """
+The connection options of the connections the pool opens first. A pool
+that discovers opens TCP connections that read `Alt-Svc`.
+""".
+-spec first_conn_opts(nhttpc:pool_opts(), map()) -> map().
+first_conn_opts(Opts, ConnOpts) ->
+    case nhttpc_opts:h3_discovery(Opts) of
+        true -> (tcp_conn_opts(Opts, ConnOpts))#{alt_svc => true};
+        false -> ConnOpts
+    end.
+
+-doc """
 The connection options of the TCP connections that replace HTTP/3 after
-a QUIC connect fails: TLS, as the `https` origin of the pool requires,
-with the versions other than `http3`. `undefined` for a pool that has no
-TCP version or no HTTP/3.
+a QUIC connect fails, for a pool that tries QUIC first without
+discovery. `undefined` for a pool that has no TCP version, no HTTP/3, or
+discovers.
 """.
 -spec tcp_fallback(nhttpc:pool_opts(), map()) -> map() | undefined.
 tcp_fallback(Opts, ConnOpts) ->
-    case dispatch_module(Opts) of
-        mixed ->
-            ConnOpts#{transport => ssl, protocols => nhttpc_opts:versions(Opts) -- [http3]};
-        nhttpc_h3_conn ->
-            undefined;
-        nhttpc_conn ->
-            undefined
+    case {dispatch_module(Opts), nhttpc_opts:h3_discovery(Opts)} of
+        {mixed, false} -> tcp_conn_opts(Opts, ConnOpts);
+        {mixed, true} -> undefined;
+        {nhttpc_h3_conn, _} -> undefined;
+        {nhttpc_conn, _} -> undefined
     end.
+
+-doc """
+TCP connection options for a pool that holds `http3`: TLS, as the
+`https` origin of the pool requires, with the versions other than
+`http3`.
+""".
+-spec tcp_conn_opts(nhttpc:pool_opts(), map()) -> map().
+tcp_conn_opts(Opts, ConnOpts) ->
+    ConnOpts#{transport => ssl, protocols => nhttpc_opts:versions(Opts) -- [http3]}.
 
 -spec protocol_module(h1 | h2 | h3 | undefined) -> nhttpc_conn | nhttpc_h3_conn.
 protocol_module(h3) -> nhttpc_h3_conn;

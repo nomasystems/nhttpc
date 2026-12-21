@@ -86,7 +86,9 @@ and at the exit of the owner, which this process monitors.
     stream_slots => nhttpc_stream_slots:slots(),
     verify => verify_none | verify_peer,
     cacerts => [public_key:der_encoded()],
-    cacertfile => file:filename()
+    cacertfile => file:filename(),
+    alt_svc => boolean(),
+    connect_port => inet:port_number()
 }.
 
 -type send_item() :: {reference(), nhttp_lib:request(), pid(), nhttpc_conn:send_opts()}.
@@ -169,7 +171,9 @@ and at the exit of the owner, which this process monitors.
     held = #{} :: #{nhttp_lib:stream_id() => #held{}},
     shared = #{} :: #{nhttp_lib:stream_id() => #shared{}},
     watches = #{} :: #{reference() => {owner | feeder, nhttp_lib:stream_id()}},
-    stream_guard = undefined :: {pid(), reference()} | undefined
+    stream_guard = undefined :: {pid(), reference()} | undefined,
+    alt_svc = off :: off | nhttpc_alt_svc:tracker(),
+    alt_used = none :: binary() | none
 }).
 
 %%%-----------------------------------------------------------------------------
@@ -318,14 +322,17 @@ init({Parent, Opts}) ->
         telemetry_connect_start = TelemetryStartTime,
         conn_ets = maps:get(conn_ets, Opts, undefined),
         stream_slots = maps:get(stream_slots, Opts, undefined),
-        gro_capable = maps:get(gro, nquic_socket:capabilities())
+        gro_capable = maps:get(gro, nquic_socket:capabilities()),
+        alt_svc = alt_svc_tracker(NormalizedHost, Opts),
+        alt_used = alt_used(NormalizedHost, Opts)
     },
 
     proc_lib:init_ack(Parent, {ok, Self}),
 
     ConnectDeadline = connect_deadline(ConnectTimeout),
     HostStr = binary_to_list(NormalizedHost),
-    case connect_quic(HostStr, Port, Opts, quic_idle_timeout(IdleTimeout), ConnectTimeout) of
+    ConnectPort = maps:get(connect_port, Opts, Port),
+    case connect_quic(HostStr, ConnectPort, Opts, quic_idle_timeout(IdleTimeout), ConnectTimeout) of
         {ok, Ctx0} ->
             HandshakeSocket = nquic_lib:ctx_socket(Ctx0),
             {Ctx1, OldSocket} =
@@ -767,7 +774,9 @@ open_h3_request_noflush(
 ) ->
     case nquic_lib:open_stream(Ctx, #{type => bidi}) of
         {ok, StreamId, Ctx1} ->
-            Headers = nhttpc_h3:request_to_h3_headers(Request, Scheme, Authority),
+            Headers = with_alt_used(
+                nhttpc_h3:request_to_h3_headers(Request, Scheme, Authority), Data#h3_data.alt_used
+            ),
             Body = iolist_to_binary(maps:get(body, Request, <<>>)),
             Feeder = feeder(Opts),
             case nhttp_h3:send_headers(H3Conn, StreamId, Headers, headers_fin(Body, Feeder)) of
@@ -1428,7 +1437,9 @@ close_on_connection_error(Code, #h3_data{ctx = Ctx} = Data) ->
 %% H3 EVENT PROCESSING
 %%%-----------------------------------------------------------------------------
 -spec process_h3_event(nhttp_h3:event(), #h3_data{}) -> #h3_data{}.
-process_h3_event({response, StreamId, Response, EndStream}, Data) ->
+process_h3_event({response, StreamId, Response, EndStream}, Data0) ->
+    #{status := Status, headers := Headers} = Response,
+    Data = observe_alt_svc(Status, Headers, Data0),
     case find_request_by_stream(StreamId, Data) of
         {ok, Ref, ReqSt} ->
             case header_limit_breach(Response, ReqSt) of
@@ -1969,6 +1980,53 @@ quic_idle_timeout(Timeout) when is_integer(Timeout) -> Timeout.
 %%%-----------------------------------------------------------------------------
 %% POOL NOTIFICATIONS
 %%%-----------------------------------------------------------------------------
+-spec alt_svc_tracker(binary(), conn_opts()) -> off | nhttpc_alt_svc:tracker().
+alt_svc_tracker(Host, #{alt_svc := true}) -> nhttpc_alt_svc:tracker(Host, quic);
+alt_svc_tracker(_Host, #{}) -> off.
+
+-doc """
+The `Alt-Used` value of a connection that a pool opened for an
+alternative, which `connect_port` marks (RFC 7838 Section 5).
+""".
+-spec alt_used(binary(), conn_opts()) -> binary() | none.
+alt_used(Host, #{connect_port := ConnectPort}) -> nhttpc_alt_svc:alt_used(Host, ConnectPort);
+alt_used(_Host, #{}) -> none.
+
+-doc """
+Read the `Alt-Svc` field of a response for a pool that discovers HTTP/3,
+and tell the pool what changed before the caller sees the response. A
+connection of any other pool pays one match.
+
+A 421 response here ends QUIC for the pool (RFC 7838 Section 6), and
+this connection drains. Its stream cap goes to zero first, so no
+checkout lands here after the caller sees the 421, and the pool hears
+of the failure before the drain, so the replacement it opens uses TCP.
+""".
+-spec observe_alt_svc(nhttp_lib:status(), nhttp_lib:headers(), #h3_data{}) -> #h3_data{}.
+observe_alt_svc(_Status, _Headers, #h3_data{alt_svc = off} = Data) ->
+    Data;
+observe_alt_svc(Status, Headers, #h3_data{alt_svc = Tracker, pool_mgr = PoolMgr} = Data) ->
+    case nhttpc_alt_svc:observe(Status, Headers, erlang:monotonic_time(millisecond), Tracker) of
+        {quiet, Tracker1} ->
+            Data#h3_data{alt_svc = Tracker1};
+        {report, quic_failed, Tracker1} ->
+            ok = nhttpc_pool:alt_svc(PoolMgr, quic_failed),
+            ok = stop_admitting_streams(Data#h3_data.stream_slots),
+            ok = notify_pool_draining(Data),
+            Data#h3_data{alt_svc = Tracker1, goaway_received = true};
+        {report, Event, Tracker1} ->
+            ok = nhttpc_pool:alt_svc(PoolMgr, Event),
+            Data#h3_data{alt_svc = Tracker1}
+    end.
+
+-spec stop_admitting_streams(nhttpc_stream_slots:slots() | undefined) -> ok.
+stop_admitting_streams(undefined) -> ok;
+stop_admitting_streams(Slots) -> nhttpc_stream_slots:set_cap(Slots, 0).
+
+-spec with_alt_used(nhttp_lib:headers(), binary() | none) -> nhttp_lib:headers().
+with_alt_used(Headers, none) -> Headers;
+with_alt_used(Headers, AltUsed) -> Headers ++ [{<<"alt-used">>, AltUsed}].
+
 -spec notify_pool_draining(#h3_data{}) -> ok.
 notify_pool_draining(#h3_data{pool_mgr = undefined}) ->
     ok;

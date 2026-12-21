@@ -195,7 +195,8 @@ socket with input unread, and the TCP reset that follows can drop them.
     stream_slots => nhttpc_stream_slots:slots(),
     max_streams_per_connection => pos_integer(),
     max_send_buffer => pos_integer() | infinity,
-    max_queued_streams => pos_integer() | infinity
+    max_queued_streams => pos_integer() | infinity,
+    alt_svc => boolean()
 }.
 
 %%%-----------------------------------------------------------------------------
@@ -312,7 +313,8 @@ socket with input unread, and the TCP reset that follows can drop them.
     drain_grace_ref = undefined :: reference() | undefined,
     stream_guard = undefined :: {pid(), reference()} | undefined,
     held_uploads = [] :: [reference()],
-    exit_barrier = none :: exit_barrier()
+    exit_barrier = none :: exit_barrier(),
+    alt_svc = off :: off | nhttpc_alt_svc:tracker()
 }).
 
 %%%-----------------------------------------------------------------------------
@@ -605,7 +607,8 @@ init({Parent, Opts}) ->
         stream_slots = StreamSlots,
         connector_pid = ConnPid,
         connector_mref = ConnMRef,
-        max_streams_per_connection = nhttpc_opts:max_streams_per_connection(Opts)
+        max_streams_per_connection = nhttpc_opts:max_streams_per_connection(Opts),
+        alt_svc = alt_svc_tracker(NormalizedHost, Opts)
     },
 
     proc_lib:init_ack(Parent, {ok, Self}),
@@ -1377,7 +1380,7 @@ advance_h1(Mode, Combined, Ref, #request_st{response = undefined} = ReqSt, Data)
                 body => <<>>
             },
             ReqSt1 = ReqSt#request_st{response = Resp, body_stream = Stream},
-            drive_h1_body(Mode, Rest, Ref, ReqSt1, Data);
+            drive_h1_body(Mode, Rest, Ref, ReqSt1, observe_alt_svc(Status, Headers, Data));
         {more, _} ->
             h1_loop(Mode, Data#conn_data{recv_buffer = Combined});
         {error, Reason} ->
@@ -1677,10 +1680,11 @@ none of, as does `request`.
 -spec process_h2_event(nhttp_h2:event(), #conn_data{}) -> #conn_data{}.
 process_h2_event({request, _StreamId, _Request, _EndStream}, Data) ->
     Data;
-process_h2_event({response, StreamId, Response, EndStream}, Data) ->
+process_h2_event({response, StreamId, Response, EndStream}, Data0) ->
+    #{status := Status, headers := Headers} = Response,
+    Data = observe_alt_svc(Status, Headers, Data0),
     case find_request_by_stream(StreamId, Data) of
         {ok, Ref, #request_st{stream = #stream_st{}} = ReqSt} ->
-            #{status := Status, headers := Headers} = Response,
             ok = stream_event(ReqSt, {headers, Status, Headers}),
             end_stream_on_fin(EndStream, Ref, StreamId, ReqSt, mark_served(Data));
         {ok, Ref, ReqSt} ->
@@ -2360,6 +2364,27 @@ mark_served(#conn_data{served = true} = Data) ->
 mark_served(#conn_data{served = false} = Data) ->
     ok = notify_pool_served(Data),
     Data#conn_data{served = true}.
+
+-spec alt_svc_tracker(binary(), conn_opts()) -> off | nhttpc_alt_svc:tracker().
+alt_svc_tracker(Host, #{alt_svc := true}) -> nhttpc_alt_svc:tracker(Host, tcp);
+alt_svc_tracker(_Host, #{}) -> off.
+
+-doc """
+Read the `Alt-Svc` field of a response for a pool that discovers HTTP/3,
+and tell the pool what changed before the caller sees the response. A
+connection of any other pool pays one match.
+""".
+-spec observe_alt_svc(nhttp_lib:status(), nhttp_lib:headers(), #conn_data{}) -> #conn_data{}.
+observe_alt_svc(_Status, _Headers, #conn_data{alt_svc = off} = Data) ->
+    Data;
+observe_alt_svc(Status, Headers, #conn_data{alt_svc = Tracker, pool_mgr = PoolMgr} = Data) ->
+    case nhttpc_alt_svc:observe(Status, Headers, erlang:monotonic_time(millisecond), Tracker) of
+        {quiet, Tracker1} ->
+            Data#conn_data{alt_svc = Tracker1};
+        {report, Event, Tracker1} ->
+            ok = nhttpc_pool:alt_svc(PoolMgr, Event),
+            Data#conn_data{alt_svc = Tracker1}
+    end.
 
 -spec total_blocked_ms(#conn_data{}, integer()) -> non_neg_integer().
 total_blocked_ms(#conn_data{send_blocked_ms = Total, send_blocked_since = undefined}, _Now) ->

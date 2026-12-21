@@ -837,6 +837,33 @@ handle_request(#{method := get, path := <<"/close-connection", _/binary>>}, Stat
 %%% DEFAULT ENDPOINTS
 %%%-----------------------------------------------------------------------------
 
+%% GET /alt-svc - The version, the authority and the alt-used field of the
+%% request. The query sets the alt-svc and age fields and the status.
+handle_request(
+    #{method := get, path := <<"/alt-svc", Query/binary>>, headers := Headers} = Req, State
+) ->
+    Params = query_params(Query),
+    AltUsed = proplists:get_value(<<"alt-used">>, Headers, <<"none">>),
+    Body = iolist_to_binary([
+        atom_to_binary(maps:get(version, Req, unknown)),
+        <<" ">>,
+        maps:get(authority, Req),
+        <<" ">>,
+        AltUsed
+    ]),
+    Fields = [
+        {Field, Value}
+     || {Key, Field} <- [{<<"value">>, <<"alt-svc">>}, {<<"age">>, <<"age">>}],
+        {Name, Value} <- Params,
+        Name =:= Key
+    ],
+    Status = binary_to_integer(proplists:get_value(<<"status">>, Params, <<"200">>)),
+    Resp = #{
+        status => Status,
+        headers => [{<<"content-type">>, <<"text/plain">>} | Fields],
+        body => Body
+    },
+    {reply, Resp, State};
 %% GET /sse - N events from nhttp_sse, Ms apart, with a keepalive comment every Ms
 handle_request(#{method := get, path := <<"/sse", Query/binary>>}, State) ->
     Params = sse_params(Query),
@@ -954,6 +981,12 @@ sse_params(<<"?", Query/binary>>) ->
     };
 sse_params(<<>>) ->
     sse_params(<<"?">>).
+
+-spec query_params(binary()) -> [{binary(), binary() | true}].
+query_params(<<"?", Query/binary>>) ->
+    uri_string:dissect_query(Query);
+query_params(<<>>) ->
+    [].
 
 -spec sse_param(binary(), [{binary(), binary() | true}], non_neg_integer()) ->
     non_neg_integer().

@@ -21,15 +21,18 @@ for a single pool.
 %%%-----------------------------------------------------------------------------
 -doc """
 Connection module of the first connection of a pool with these options.
-`nhttpc_h3_conn` when `versions` holds `http3`. A pool that also holds a
-TCP version replaces a connection that fails its QUIC connect with an
-`nhttpc_conn` connection.
+`nhttpc_conn` when `versions` puts `http3` first with a TCP version after
+it: the pool opens QUIC connections only for an alternative that the
+origin advertises. `nhttpc_h3_conn` when `versions` holds `http3`
+elsewhere. A pool that also holds a TCP version then replaces a
+connection that fails its QUIC connect with an `nhttpc_conn` connection.
 """.
 -spec conn_module(nhttpc:pool_opts()) -> nhttpc_conn | nhttpc_h3_conn.
 conn_module(Opts) ->
-    case lists:member(http3, nhttpc_opts:versions(Opts)) of
-        true -> nhttpc_h3_conn;
-        false -> nhttpc_conn
+    case {nhttpc_opts:h3_discovery(Opts), lists:member(http3, nhttpc_opts:versions(Opts))} of
+        {true, true} -> nhttpc_conn;
+        {false, true} -> nhttpc_h3_conn;
+        {false, false} -> nhttpc_conn
     end.
 
 -doc "Start a new connection of `Module` under this supervisor.".

@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- HTTP/3: a pool with `http3` first in `versions` and a TCP version after
+  it opens its first connection over TCP. It uses QUIC only while the origin
+  advertises `h3` in `Alt-Svc` (RFC 7838). A failed QUIC connect or a 421
+  response on QUIC keeps the pool on TCP.
 - Require `nhttp_lib` 2.3.0, which requires `nquic` 1.3.0.
 - HTTP/3: `nhttpc:stream/2` with a `{stream, Source}` body gives
   `{invalid_opts, stream_requires_http2}`.
