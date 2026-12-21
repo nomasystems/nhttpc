@@ -190,9 +190,9 @@ pool_transport(Opts) ->
     end.
 
 -doc """
-Wire transport for a request, derived from URL scheme + `tls` presence
-+ `versions`:
-  * `https` URL with `http3` in `versions` — `quic`.
+Wire transport for the first attempt of a request, derived from URL
+scheme + `tls` presence + `versions`:
+  * `https` URL with `http3` first in `versions` — `quic`.
   * `https` URL — `ssl`.
   * `http`  URL — `tcp`.
 A `tls` map is meaningful only on `https` URLs; on `http` it is
@@ -200,9 +200,9 @@ ignored.
 """.
 -spec request_transport(nhttpc_url:http_url_info(), map()) -> tcp | ssl | quic.
 request_transport(#{scheme := https}, Opts) ->
-    case lists:member(http3, versions(Opts, [])) of
-        true -> quic;
-        false -> ssl
+    case transports(Opts) of
+        [quic | _] -> quic;
+        [tcp | _] -> ssl
     end;
 request_transport(#{scheme := http}, _Opts) ->
     tcp.

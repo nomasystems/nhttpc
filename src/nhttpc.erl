@@ -288,14 +288,18 @@ no client certificate and takes the server name from the host. So when
 `server_name_indication`, `wildcard_hostname`, `supported_groups` and a
 non-empty `extra` give `{invalid_opts, {http3_tls_option, Key}}`.
 
-When `versions` holds `http3` and a TCP version, a failed QUIC connect
-falls back to TLS over TCP with the other versions (RFC 9114
-Section 3.1). The fallback first costs the QUIC connect timeout,
-`timeouts.connect`.
+The order of `versions` is the order of the connect attempts. When
+`versions` holds `http3` and a TCP version, a failed connect moves to
+the other transport. A failed QUIC connect falls back to TLS over TCP
+with the other versions (RFC 9114 Section 3.1), and a failed TCP connect
+falls back to QUIC. The fallback first costs the time of the failed
+connect.
 
-- `oneshot`: the TCP exchange gets the request time that the QUIC
-  connect left. A failure after the QUIC connect does not fall back,
-  because the request can have reached the server.
+- `oneshot`, for `request/2` and `stream/2`: a failure after the
+  connect does not fall back, because the request can have reached the
+  server. When both connects fail, the caller gets the error of the
+  last one. A request gets the request time that the first connect
+  left.
 - `open/2`: the connection is HTTP/2 or HTTP/1.1.
 - A pool that lists a TCP version before `http3`: when one connection
   fails before it is ready, every later connection of the pool uses
