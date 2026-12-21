@@ -149,7 +149,7 @@ send_with_error(Socket, Data) ->
 Wrap the result of `nhttp_h2:send_headers/4` with the `http2_error` tag on
 failure, for `maybe` expressions. The input is the narrow result of a
 HEADERS send: a DATA send on a queued codec also answers `{queued, ...}`,
-and `nhttpc_stream_send:send_h2_body/5` is the path for those.
+and `nhttpc_stream_send:send_h2_body/6` is the path for those.
 """.
 -spec wrap_h2_send_result({ok, nhttp_h2:conn(), iodata()} | {error, nhttp_h2:send_error()}) ->
     {ok, nhttp_h2:conn(), iodata()} | {error, nhttpc_error:any_reason()}.

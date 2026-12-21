@@ -422,6 +422,23 @@ to the socket. An upload that reaches its request timeout with octets
 still held sends RST_STREAM and answers
 `{stream_error, {protocol, refused_stream}}`.
 
+On a pool and on a connection from `open/2`, a response that ends before
+the body reaches the caller at once, and the connection sends the rest of
+the body. On `oneshot` HTTP/2, the request sends the rest of the body and
+then returns the response. When the response came while the body was
+still waiting for credit, the request sends a PING after the last frame
+and waits for the answer, so the server read the whole body when the
+call returns. RST_STREAM from the server, a close of the connection or the
+request deadline ends that wait, and the answer is the response. At the
+deadline the client resets the stream with CANCEL.
+
+A source that returns `{error, Reason}` after the response is complete does
+not change the answer, on each `via` and on HTTP/2 and HTTP/3. A server
+that answers before the end of the body does not need the rest of it. The
+client resets the stream and logs a warning with the event
+`upload_failed_after_response`. The report holds `version`, `stream_id`,
+`peer` and `reason`.
+
 `request/2` takes a file source and an iterator with
 `via => {pool, Ref}` and `via => {conn, Conn}` on HTTP/2 and HTTP/3.
 `stream/2` takes them on HTTP/2. On that path:
@@ -435,13 +452,14 @@ still held sends RST_STREAM and answers
 - An iterator that returns `{error, Reason}`, or that fails, resets the
   stream: RST_STREAM and CANCEL on HTTP/2, RESET_STREAM and
   H3_REQUEST_CANCELLED on HTTP/3. The answer is
-  `{body_error, {iterator, Reason}}`.
+  `{body_error, {iterator, Reason}}`, unless the response is complete.
 - `cancel/1`, the exit of the owner and the request timeout stop the
   source. The request timeout gives `{timeout, request}`.
-- On HTTP/2, a response that ends before the body does stops the source.
-  On HTTP/3 the source runs to its end after such a response
-  (RFC 9114 Section 4.1.2), unless the server sends STOP_SENDING. The
-  request deadline still bounds it.
+- A response that ends before the body does not stop the source. The
+  source runs to its end after it (RFC 9113 Section 8.1, RFC 9114
+  Section 4.1). RST_STREAM on HTTP/2, STOP_SENDING on HTTP/3, `cancel/1`,
+  the exit of the owner and the request deadline stop it. The stream
+  keeps its slot until the body ends.
 - `stream/2` sends the response events while the source runs.
 - The request goes out one time. `retry` has no effect, and a redirect
   is not followed.
@@ -458,7 +476,8 @@ request. That process owns the QUIC connection, runs the source and
 calls `on_upload_progress`. An iterator that waits for messages gets
 them in that process. The caller gets the result only. A source or an
 `on_upload_progress` that raises gives `{body_error, {iterator, Reason}}`,
-with `Reason` the exit reason of a process that raises the same way.
+with `Reason` the exit reason of a process that raises the same way. After
+a complete response, the answer is the response.
 
 The flow control windows of the peer bound the body of that request. The
 source gives the next chunk only when QUIC took the last one, and

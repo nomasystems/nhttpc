@@ -16,16 +16,23 @@ that outruns the peer's credit waits in the codec, bounded by
 `nhttpc_h2:max_send_buffer/0`, and the uploader reads the socket while
 it waits, so that the WINDOW_UPDATE frames that free the queue are
 seen. Progress reports the octets written to the socket.
+
+A response that ends before the body does not stop it. The body goes on
+to its end, then a PING round trip shows that the peer read it, and the
+response returns. RST_STREAM from the peer, a lost connection or the
+request deadline ends the body first, and the response stands. It stands
+after a failure of the source too, and that failure goes to the log.
 """.
 
 -include("nhttpc.hrl").
 
 -export([
     do_streaming_upload/5,
+    h2_deadline/1,
     h3_upload/2,
     next_h3_chunk/1,
     prepare_stream_source/2,
-    send_h2_body/5
+    send_h2_body/6
 ]).
 
 %%%-----------------------------------------------------------------------------
@@ -74,10 +81,13 @@ holds what the send windows cannot take yet.
 -type on_upload_progress_callback() ::
     fun((Sent :: non_neg_integer(), Total :: non_neg_integer() | unknown) -> ok).
 
+-type h2_upload_state() :: sending | answered | confirming | done.
+
 %%%-----------------------------------------------------------------------------
 %% MACROS
 %%%-----------------------------------------------------------------------------
 -define(DEFAULT_CHUNK_SIZE, 65536).
+-define(H2_CANCEL_WAIT_MS, 5000).
 
 %%%-----------------------------------------------------------------------------
 %% RECORDS
@@ -91,8 +101,10 @@ holds what the send windows cannot take yet.
     progress_cb :: on_upload_progress_callback() | undefined,
     sent = 0 :: non_neg_integer(),
     total :: non_neg_integer() | unknown,
+    deadline :: integer() | infinity,
     events = [] :: [nhttp_h2:event()],
-    open = true :: boolean()
+    state = sending :: h2_upload_state(),
+    ping = undefined :: binary() | undefined
 }).
 
 -record(h3_source, {
@@ -332,6 +344,7 @@ through the codec send queue, then the response.
 ) ->
     {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
 do_h2_streaming_upload(Socket, Req, Iterator, Size, Opts, Timeout) ->
+    Deadline = h2_deadline(Timeout),
     H2Conn0 = nhttp_h2:new(client, nhttpc_h2:codec_settings()),
     Preface = nhttp_h2:preface(H2Conn0),
     Headers = request_to_h2_headers_with_size(Req, Size),
@@ -345,7 +358,7 @@ do_h2_streaming_upload(Socket, Req, Iterator, Size, Opts, Timeout) ->
                 nhttp_h2:send_headers(H2Conn2, StreamId, Headers, nofin)
             ),
         ok ?= nhttpc_h2:send_with_error(Socket, HeaderFrame),
-        Upload = new_h2_upload(Socket, H2Conn3, StreamId, Timeout, ProgressCb, Size),
+        Upload = new_h2_upload(Socket, H2Conn3, StreamId, Timeout, Deadline, ProgressCb, Size),
         {ok, FinalH2Conn, Events} ?= stream_h2_upload_data(Iterator, Upload),
         recv_h2_response(Socket, FinalH2Conn, StreamId, Timeout, Events)
     end.
@@ -433,15 +446,30 @@ request_to_h2_headers_with_size(Req, Size) ->
 -doc """
 Stream the DATA frames of an iterator body. Each chunk is offered to the
 codec as it is pulled, and the last frame is an empty one with
-END_STREAM. The iterator is left alone once the peer ends the stream. An
-iterator that fails resets the stream, so the peer discards the part of the
-body that it has.
+END_STREAM. A response that ends first does not stop the iterator. The
+request deadline does, and the stream is reset with CANCEL. The
+iterator is left alone once the peer resets the stream. An iterator that
+fails resets the stream, so the peer discards the part of the body that it
+has. A complete response stands after that failure, which goes to the log.
 """.
 -spec stream_h2_upload_data(stream_iterator(), #h2_upload{}) ->
     {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
-stream_h2_upload_data(_Iterator, #h2_upload{open = false} = Upload) ->
-    drain_h2_queue(Upload);
+stream_h2_upload_data(_Iterator, #h2_upload{state = done} = Upload) ->
+    finish_h2_upload(Upload);
+stream_h2_upload_data(Iterator, #h2_upload{state = answered} = Upload) ->
+    case recv_timeout(Upload) of
+        0 ->
+            {ok, Upload1} = h2_upload_timed_out(Upload),
+            finish_h2_upload(Upload1);
+        _Left ->
+            pull_h2_chunk(Iterator, Upload)
+    end;
 stream_h2_upload_data(Iterator, Upload) ->
+    pull_h2_chunk(Iterator, Upload).
+
+-spec pull_h2_chunk(stream_iterator(), #h2_upload{}) ->
+    {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
+pull_h2_chunk(Iterator, Upload) ->
     case Iterator() of
         {ok, Chunk, NextIterator} ->
             maybe
@@ -454,9 +482,19 @@ stream_h2_upload_data(Iterator, Upload) ->
                 drain_h2_queue(Upload1)
             end;
         {error, Reason} ->
-            ok = reset_h2_upload(Upload),
-            nhttp_error:upload_error(Reason)
+            fail_h2_upload(nhttp_error:upload_error(Reason), Upload)
     end.
+
+-spec fail_h2_upload({error, nhttpc_error:any_reason()}, #h2_upload{}) ->
+    {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
+fail_h2_upload(Error, #h2_upload{state = sending} = Upload) ->
+    ok = cancel_h2_upload(Upload),
+    Error;
+fail_h2_upload(Error, #h2_upload{state = answered} = Upload) ->
+    #h2_upload{socket = Socket, stream_id = StreamId} = Upload,
+    ok = nhttpc_upload:report_late_failure(http2, StreamId, nhttp_sock:peername(Socket), Error),
+    ok = cancel_h2_upload(Upload),
+    finish_h2_upload(Upload).
 
 %%%-----------------------------------------------------------------------------
 %% INTERNAL: HTTP/2 SEND QUEUE
@@ -472,11 +510,13 @@ and write what it drained. A sender that stops reading while it waits
 for credit never sees the WINDOW_UPDATE it waits for (RFC 9113 Section
 5.2.2). A silent peer is a timeout with octets still queued: the stream
 is reset, so the peer discards a request it never processed, and the
-caller gets the retryable refusal.
+caller gets the retryable refusal. Once the response is complete, the
+read waits until the request deadline at most, and a failure of the
+connection ends the body and keeps the response.
 """.
 -spec await_h2_credit(#h2_upload{}) -> {ok, #h2_upload{}} | {error, nhttpc_error:any_reason()}.
-await_h2_credit(#h2_upload{socket = Socket, h2_conn = H2Conn, timeout = Timeout} = Upload) ->
-    case nhttp_sock:recv(Socket, 0, Timeout) of
+await_h2_credit(#h2_upload{socket = Socket, h2_conn = H2Conn} = Upload) ->
+    case nhttp_sock:recv(Socket, 0, recv_timeout(Upload)) of
         {ok, Data} ->
             case nhttp_h2:recv(H2Conn, Data) of
                 {ok, Events, H2Conn1} ->
@@ -487,30 +527,94 @@ await_h2_credit(#h2_upload{socket = Socket, h2_conn = H2Conn, timeout = Timeout}
                             {ok,
                                 note_h2_upload_events(Events, Upload#h2_upload{h2_conn = H2Conn1})};
                         {error, Reason} ->
-                            nhttp_error:send_error(Reason)
+                            h2_upload_lost(Upload, nhttp_error:send_error(Reason))
                     end;
                 {error, Reason} ->
-                    {error, {http2_error, Reason}}
+                    h2_upload_lost(Upload, {error, {http2_error, Reason}})
             end;
         {error, timeout} ->
-            abort_h2_upload(Upload);
+            h2_upload_timed_out(Upload);
         {error, Reason} ->
-            nhttp_error:recv_error(Reason)
+            h2_upload_lost(Upload, nhttp_error:recv_error(Reason))
     end.
 
 -doc """
+Wait until the peer read the whole body of a request whose response came
+first. A PING goes after the last DATA frame, and the peer answers it only
+after it read every frame before it (RFC 9113 Section 6.7). The socket
+closes after this, and a close with octets in flight can reach the peer as
+a TCP reset that drops the end of the body.
+""".
+-spec confirm_h2_body(#h2_upload{}) ->
+    {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
+confirm_h2_body(Upload) ->
+    send_h2_barrier([], Upload).
+
+-doc """
+Cancel the stream of an upload whose source failed, and wait until the
+peer read the RST_STREAM. The caller closes the socket next. A close with
+unread input becomes a TCP reset, and the reset drops the octets that
+still wait in a queue on either side. The RST_STREAM goes with a PING, and
+the wait for its ACK ends at the request deadline or after
+`?H2_CANCEL_WAIT_MS`, whichever comes first.
+""".
+-spec cancel_h2_upload(#h2_upload{}) -> ok.
+cancel_h2_upload(#h2_upload{h2_conn = H2Conn, stream_id = StreamId} = Upload) ->
+    {ok, H2Conn1, RstFrame} = nhttp_h2:send_rst_stream(H2Conn, StreamId, cancel),
+    Deadline = cancel_deadline(Upload#h2_upload.deadline),
+    Bounded = Upload#h2_upload{h2_conn = H2Conn1, deadline = Deadline},
+    {ok, _H2Conn, _Events} = send_h2_barrier(RstFrame, Bounded),
+    ok.
+
+-spec cancel_deadline(integer() | infinity) -> integer().
+cancel_deadline(infinity) ->
+    erlang:monotonic_time(millisecond) + ?H2_CANCEL_WAIT_MS;
+cancel_deadline(Deadline) ->
+    min(Deadline, erlang:monotonic_time(millisecond) + ?H2_CANCEL_WAIT_MS).
+
+-doc """
+Write `Before` and a PING in one write, then read the socket until the
+ACK of that PING or the deadline. The peer answers the PING only after it
+read every frame before it (RFC 9113 Section 6.7). A failure of the
+connection ends the wait.
+""".
+-spec send_h2_barrier(iodata(), #h2_upload{}) ->
+    {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
+send_h2_barrier(Before, #h2_upload{socket = Socket, h2_conn = H2Conn} = Upload) ->
+    Opaque = <<(erlang:unique_integer()):64>>,
+    {ok, H2Conn1, Frame} = nhttp_h2:send_ping(H2Conn, Opaque),
+    Confirming = Upload#h2_upload{h2_conn = H2Conn1, state = confirming, ping = Opaque},
+    case nhttp_sock:send(Socket, [Before, Frame]) of
+        ok -> await_h2_ack(Confirming);
+        {error, _Reason} -> finish_h2_upload(Confirming)
+    end.
+
+-spec await_h2_ack(#h2_upload{}) ->
+    {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
+await_h2_ack(#h2_upload{state = confirming} = Upload) ->
+    maybe
+        {ok, Upload1} ?= await_h2_credit(Upload),
+        await_h2_ack(Upload1)
+    end;
+await_h2_ack(#h2_upload{state = done} = Upload) ->
+    finish_h2_upload(Upload).
+
+-doc """
 Read the socket until the codec holds no octets of the stream. The
-peer's credit drains the queue, and END_STREAM rides the last frame.
+peer's credit drains the queue, and END_STREAM rides the last frame. A
+body that outlived its response ends with the PING of `confirm_h2_body/1`.
 """.
 -spec drain_h2_queue(#h2_upload{}) ->
     {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
-drain_h2_queue(#h2_upload{open = false} = Upload) ->
+drain_h2_queue(#h2_upload{state = done} = Upload) ->
     finish_h2_upload(Upload);
-drain_h2_queue(#h2_upload{h2_conn = H2Conn, stream_id = StreamId} = Upload) ->
-    case nhttp_h2:send_buffer_bytes(H2Conn, StreamId) of
-        0 ->
+drain_h2_queue(#h2_upload{h2_conn = H2Conn, stream_id = StreamId, state = State} = Upload) ->
+    case {nhttp_h2:send_buffer_bytes(H2Conn, StreamId), State} of
+        {0, sending} ->
             finish_h2_upload(Upload);
-        _Held ->
+        {0, answered} ->
+            confirm_h2_body(Upload);
+        {_Held, _State} ->
             maybe
                 {ok, Upload1} ?= await_h2_credit(Upload),
                 drain_h2_queue(Upload1)
@@ -521,26 +625,78 @@ drain_h2_queue(#h2_upload{h2_conn = H2Conn, stream_id = StreamId} = Upload) ->
 finish_h2_upload(#h2_upload{h2_conn = H2Conn, events = Events}) ->
     {ok, H2Conn, lists:reverse(Events)}.
 
--spec keep_h2_event(nhttp_h2:event(), nhttp_h2:fin(), #h2_upload{}) -> #h2_upload{}.
-keep_h2_event(Event, nofin, #h2_upload{events = Events} = Upload) ->
+-doc """
+The request deadline of a oneshot HTTP/2 request, in monotonic
+milliseconds. A caller takes it before the SETTINGS exchange, so the wait
+for the SETTINGS of the peer counts.
+""".
+-spec h2_deadline(timeout()) -> integer() | infinity.
+h2_deadline(infinity) -> infinity;
+h2_deadline(Timeout) -> erlang:monotonic_time(millisecond) + Timeout.
+
+-doc """
+End the upload on a failure of the connection. Before the response it is
+the error of the request. After the response the body ends with the
+connection, and the response stands.
+""".
+-spec h2_upload_lost(#h2_upload{}, {error, nhttpc_error:any_reason()}) ->
+    {ok, #h2_upload{}} | {error, nhttpc_error:any_reason()}.
+h2_upload_lost(#h2_upload{state = sending}, Error) ->
+    Error;
+h2_upload_lost(#h2_upload{state = answered} = Upload, _Error) ->
+    {ok, Upload#h2_upload{state = done}};
+h2_upload_lost(#h2_upload{state = confirming} = Upload, _Error) ->
+    {ok, Upload#h2_upload{state = done}}.
+
+-doc """
+A read waited its whole time. Before the response the request is refused.
+A body that outlived its response is cancelled at the deadline, and a
+PING with no answer leaves the body to the peer.
+""".
+-spec h2_upload_timed_out(#h2_upload{}) -> {ok, #h2_upload{}} | {error, nhttpc_error:any_reason()}.
+h2_upload_timed_out(#h2_upload{state = sending} = Upload) ->
+    abort_h2_upload(Upload);
+h2_upload_timed_out(#h2_upload{state = answered} = Upload) ->
+    ok = reset_h2_upload(Upload),
+    {ok, Upload#h2_upload{state = done}};
+h2_upload_timed_out(#h2_upload{state = confirming} = Upload) ->
+    {ok, Upload#h2_upload{state = done}}.
+
+-doc """
+Keep an event for the response loop. `answered`: the response of the
+stream is complete, and the body goes on. `done`: the stream or the
+connection ended, and the body stops.
+""".
+-spec keep_h2_event(nhttp_h2:event(), none | answered | done, #h2_upload{}) -> #h2_upload{}.
+keep_h2_event(Event, none, #h2_upload{events = Events} = Upload) ->
     Upload#h2_upload{events = [Event | Events]};
-keep_h2_event(Event, fin, #h2_upload{events = Events} = Upload) ->
-    Upload#h2_upload{events = [Event | Events], open = false}.
+keep_h2_event(Event, answered, #h2_upload{events = Events, state = sending} = Upload) ->
+    Upload#h2_upload{events = [Event | Events], state = answered};
+keep_h2_event(Event, answered, #h2_upload{events = Events} = Upload) ->
+    Upload#h2_upload{events = [Event | Events]};
+keep_h2_event(Event, done, #h2_upload{events = Events} = Upload) ->
+    Upload#h2_upload{events = [Event | Events], state = done}.
+
+-spec h2_response_end(nhttp_h2:fin()) -> none | answered.
+h2_response_end(nofin) -> none;
+h2_response_end(fin) -> answered.
 
 -spec new_h2_upload(
     nhttp_sock:t(),
     nhttp_h2:conn(),
     nhttp_lib:stream_id(),
     timeout(),
+    integer() | infinity,
     on_upload_progress_callback() | undefined,
     non_neg_integer() | unknown
 ) -> #h2_upload{}.
-new_h2_upload(Socket, H2Conn, StreamId, Timeout, ProgressCb, Total) ->
+new_h2_upload(Socket, H2Conn, StreamId, Timeout, Deadline, ProgressCb, Total) ->
     #h2_upload{
         socket = Socket,
         h2_conn = H2Conn,
         stream_id = StreamId,
         timeout = Timeout,
+        deadline = Deadline,
         slice = nhttpc_h2:max_send_buffer(),
         progress_cb = ProgressCb,
         total = Total
@@ -575,44 +731,46 @@ note_h2_upload_event(settings_ack, Upload) ->
     Upload;
 note_h2_upload_event({ping, _Data}, Upload) ->
     Upload;
+note_h2_upload_event({ping_ack, Opaque}, #h2_upload{ping = Opaque, state = confirming} = Up) ->
+    Up#h2_upload{state = done};
 note_h2_upload_event({ping_ack, _Data}, Upload) ->
     Upload;
 note_h2_upload_event({goaway, _LastStreamId, _Code, _Debug} = Event, Upload) ->
-    keep_h2_event(Event, fin, Upload);
+    keep_h2_event(Event, done, Upload);
 note_h2_upload_event(
     {response, StreamId, _Resp, Fin} = Event, #h2_upload{stream_id = StreamId} = Up
 ) ->
-    keep_h2_event(Event, Fin, Up);
+    keep_h2_event(Event, h2_response_end(Fin), Up);
 note_h2_upload_event({data, StreamId, _Data, Fin} = Event, #h2_upload{stream_id = StreamId} = Up) ->
-    keep_h2_event(Event, Fin, Up);
+    keep_h2_event(Event, h2_response_end(Fin), Up);
 note_h2_upload_event(
     {trailers, StreamId, _Trailers} = Event, #h2_upload{stream_id = StreamId} = Up
 ) ->
-    keep_h2_event(Event, fin, Up);
+    keep_h2_event(Event, answered, Up);
 note_h2_upload_event(
     {stream_reset, StreamId, _Code} = Event, #h2_upload{stream_id = StreamId} = Up
 ) ->
-    keep_h2_event(Event, fin, Up);
+    keep_h2_event(Event, done, Up);
 note_h2_upload_event(
     {stream_closed, StreamId, _Code} = Event, #h2_upload{stream_id = StreamId} = Up
 ) ->
-    keep_h2_event(Event, fin, Up);
+    keep_h2_event(Event, done, Up);
 note_h2_upload_event({stream_refused, StreamId} = Event, #h2_upload{stream_id = StreamId} = Up) ->
-    keep_h2_event(Event, fin, Up);
+    keep_h2_event(Event, done, Up);
 note_h2_upload_event({request, _StreamId, _Request, _Fin} = Event, Upload) ->
-    keep_h2_event(Event, nofin, Upload);
+    keep_h2_event(Event, none, Upload);
 note_h2_upload_event({response, _OtherStream, _Resp, _Fin} = Event, Upload) ->
-    keep_h2_event(Event, nofin, Upload);
+    keep_h2_event(Event, none, Upload);
 note_h2_upload_event({data, _OtherStream, _Data, _Fin} = Event, Upload) ->
-    keep_h2_event(Event, nofin, Upload);
+    keep_h2_event(Event, none, Upload);
 note_h2_upload_event({trailers, _OtherStream, _Trailers} = Event, Upload) ->
-    keep_h2_event(Event, nofin, Upload);
+    keep_h2_event(Event, none, Upload);
 note_h2_upload_event({stream_reset, _OtherStream, _Code} = Event, Upload) ->
-    keep_h2_event(Event, nofin, Upload);
+    keep_h2_event(Event, none, Upload);
 note_h2_upload_event({stream_closed, _OtherStream, _Code} = Event, Upload) ->
-    keep_h2_event(Event, nofin, Upload);
+    keep_h2_event(Event, none, Upload);
 note_h2_upload_event({stream_refused, _OtherStream} = Event, Upload) ->
-    keep_h2_event(Event, nofin, Upload).
+    keep_h2_event(Event, none, Upload).
 
 -spec note_h2_upload_events([nhttp_h2:event()], #h2_upload{}) -> #h2_upload{}.
 note_h2_upload_events(Events, Upload) ->
@@ -625,7 +783,7 @@ slice at the bound is accepted once the queue has drained enough.
 """.
 -spec offer_h2_data(iodata(), non_neg_integer(), nhttp_h2:fin(), #h2_upload{}) ->
     {ok, #h2_upload{}} | {error, nhttpc_error:any_reason()}.
-offer_h2_data(_Data, _Size, _Fin, #h2_upload{open = false} = Upload) ->
+offer_h2_data(_Data, _Size, _Fin, #h2_upload{state = done} = Upload) ->
     {ok, Upload};
 offer_h2_data(Data, Size, Fin, #h2_upload{slice = Slice} = Upload) when Size =< Slice ->
     offer_h2_slice(Data, Size, Fin, Upload);
@@ -665,16 +823,24 @@ Send a body the caller holds in memory on an open stream, and read the
 socket until every octet is on the wire. An empty body sends nothing,
 because the HEADERS frame of such a request carries END_STREAM. The
 result carries the response events the peer sent meanwhile, for the
-response loop to continue with.
+response loop to continue with. `Timeout` bounds each read before the
+response, and `Deadline` bounds a body that outlives it.
 """.
--spec send_h2_body(nhttp_sock:t(), nhttp_h2:conn(), nhttp_lib:stream_id(), iodata(), timeout()) ->
+-spec send_h2_body(
+    nhttp_sock:t(),
+    nhttp_h2:conn(),
+    nhttp_lib:stream_id(),
+    iodata(),
+    timeout(),
+    integer() | infinity
+) ->
     {ok, nhttp_h2:conn(), [nhttp_h2:event()]} | {error, nhttpc_error:any_reason()}.
-send_h2_body(Socket, H2Conn, StreamId, Body, Timeout) ->
+send_h2_body(Socket, H2Conn, StreamId, Body, Timeout, Deadline) ->
     case iolist_size(Body) of
         0 ->
             {ok, H2Conn, []};
         Size ->
-            Upload = new_h2_upload(Socket, H2Conn, StreamId, Timeout, undefined, Size),
+            Upload = new_h2_upload(Socket, H2Conn, StreamId, Timeout, Deadline, undefined, Size),
             maybe
                 {ok, Upload1} ?= offer_h2_data(Body, Size, fin, Upload),
                 drain_h2_queue(Upload1)
@@ -693,6 +859,18 @@ reset_h2_upload(#h2_upload{socket = Socket, h2_conn = H2Conn, stream_id = Stream
         {error, _Reason} -> ok
     end.
 
+-doc """
+The time one read waits. Before the response it is the request timeout,
+for each read. After it, the read ends at the request deadline.
+""".
+-spec recv_timeout(#h2_upload{}) -> timeout().
+recv_timeout(#h2_upload{state = sending, timeout = Timeout}) ->
+    Timeout;
+recv_timeout(#h2_upload{deadline = infinity}) ->
+    infinity;
+recv_timeout(#h2_upload{deadline = Deadline}) ->
+    max(0, Deadline - erlang:monotonic_time(millisecond)).
+
 -spec write_h2_frames(iodata(), non_neg_integer(), #h2_upload{}) ->
     {ok, #h2_upload{}} | {error, nhttpc_error:any_reason()}.
 write_h2_frames([], 0, Upload) ->
@@ -702,7 +880,7 @@ write_h2_frames(Frames, Emitted, #h2_upload{socket = Socket} = Upload) ->
         ok ->
             {ok, note_h2_sent(Emitted, Upload)};
         {error, Reason} ->
-            nhttp_error:send_error(Reason)
+            h2_upload_lost(Upload, nhttp_error:send_error(Reason))
     end.
 
 %%%-----------------------------------------------------------------------------

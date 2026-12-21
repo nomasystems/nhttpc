@@ -349,7 +349,7 @@ wrap_h2_send_result_error(_Config) ->
     ?assertEqual({error, {http2_error, flow_control}}, Result).
 
 send_h2_body_no_body(_Config) ->
-    Result = nhttpc_stream_send:send_h2_body(undefined, mock_conn, 1, <<>>, 5000),
+    Result = nhttpc_stream_send:send_h2_body(undefined, mock_conn, 1, <<>>, 5000, infinity),
     ?assertEqual({ok, mock_conn, []}, Result).
 
 %%%-----------------------------------------------------------------------------

@@ -28,6 +28,7 @@ call of the iterator runs.
     attach/2,
     demand/3,
     release/2,
+    report_late_failure/4,
     stop/1
 ]).
 
@@ -89,6 +90,31 @@ release({error, _Reason}, #{stream := #{upload := Feeder}}) ->
     stop(Feeder);
 release(_Result, _SendOpts) ->
     ok.
+
+-doc """
+Log the failure of a body whose response is complete, on a shared
+connection and on `oneshot`. The caller gets the response and not this
+failure: a server that answers before the end of the body does not need
+the rest of it (RFC 9113 Section 8.1, RFC 9114 Section 4.1).
+""".
+-spec report_late_failure(
+    http2 | http3,
+    nhttp_lib:stream_id(),
+    {ok, nhttp_lib:peer()} | {error, nhttp_sock:socket_error()},
+    {error, nhttpc_error:any_reason()}
+) -> ok.
+report_late_failure(Version, StreamId, Peer, {error, Reason}) ->
+    {error, Public} = nhttpc_error:wrap(Reason),
+    logger:warning(
+        #{
+            event => upload_failed_after_response,
+            version => Version,
+            stream_id => StreamId,
+            peer => peer_address(Peer),
+            reason => Public
+        },
+        #{domain => [nhttpc, upload]}
+    ).
 
 -doc "Stop the process, in a call of the iterator too. A process that is gone is not an error.".
 -spec stop(pid()) -> ok.
@@ -164,6 +190,11 @@ next_piece(Max, #state{rest = Rest} = State) when byte_size(Rest) =< Max ->
 next_piece(Max, #state{rest = Rest} = State) ->
     <<Piece:Max/binary, Tail/binary>> = Rest,
     {{data, Piece}, State#state{rest = Tail}}.
+
+-spec peer_address({ok, nhttp_lib:peer()} | {error, nhttp_sock:socket_error()}) ->
+    nhttp_lib:peer() | undefined.
+peer_address({ok, Peer}) -> Peer;
+peer_address({error, _Reason}) -> undefined.
 
 -spec valid_source(term()) -> boolean().
 valid_source({file, Path}) -> is_list(Path) orelse is_binary(Path);
