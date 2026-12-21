@@ -34,7 +34,14 @@ request.
     open_tcp_first_uses_tcp/1,
     open_tcp_first_falls_back_to_quic/1,
     open_quic_first_falls_back_to_tcp/1,
-    open_failed_fallback_returns_the_last_error/1
+    open_failed_fallback_returns_the_last_error/1,
+    pool_tcp_first_uses_tcp/1,
+    pool_tcp_first_falls_back_to_quic/1,
+    pool_quic_first_uses_quic/1,
+    pool_quic_first_falls_back_to_tcp_at_once/1,
+    pool_keeps_the_first_handshake/1,
+    pool_selects_again_when_empty/1,
+    pool_failed_round_counts_one_failure/1
 ]).
 
 -define(WAIT_MS, 10000).
@@ -52,7 +59,14 @@ all() ->
         open_tcp_first_uses_tcp,
         open_tcp_first_falls_back_to_quic,
         open_quic_first_falls_back_to_tcp,
-        open_failed_fallback_returns_the_last_error
+        open_failed_fallback_returns_the_last_error,
+        pool_tcp_first_uses_tcp,
+        pool_tcp_first_falls_back_to_quic,
+        pool_quic_first_uses_quic,
+        pool_quic_first_falls_back_to_tcp_at_once,
+        pool_keeps_the_first_handshake,
+        pool_selects_again_when_empty,
+        pool_failed_round_counts_one_failure
     ].
 
 init_per_suite(Config) ->
@@ -73,7 +87,12 @@ init_per_testcase(Case, Config) ->
     [{port, free_port()}, {server_name, Case} | Config].
 
 end_per_testcase(Case, _Config) ->
-    case whereis(Case) of
+    ok = nhttpc_pool_sup:stop(order_pool),
+    ok = stop_registered(quic_server),
+    stop_registered(Case).
+
+stop_registered(Name) ->
+    case whereis(Name) of
         undefined -> ok;
         Server -> stop_server(Server)
     end.
@@ -172,8 +191,150 @@ open_failed_fallback_returns_the_last_error(Config) ->
     ok = gen_udp:close(Udp).
 
 %%%-----------------------------------------------------------------------------
+%%% POOL
+%%%-----------------------------------------------------------------------------
+
+pool_tcp_first_uses_tcp(Config) ->
+    Port = ?config(port, Config),
+    Server = start_server(Port, [http1_1, http2, http3], Config),
+    ok = start_pool(Port, #{versions => [http2, http3], max_streams_per_connection => 2}, Config),
+    ?assertEqual([http2, http2, http2], [pool_version(Port) || _ <- lists:seq(1, 3)]),
+    ok = stop_pool(),
+    ok = stop_server(Server).
+
+pool_tcp_first_falls_back_to_quic(Config) ->
+    Port = ?config(port, Config),
+    Server = start_server(Port, [http3], Config),
+    ok = start_pool(Port, #{versions => [http2, http3]}, Config),
+    ?assertEqual(http3, pool_version(Port)),
+    ok = stop_pool(),
+    ok = stop_server(Server).
+
+pool_quic_first_uses_quic(Config) ->
+    Port = ?config(port, Config),
+    Server = start_server(Port, [http1_1, http2, http3], Config),
+    ok = start_pool(Port, #{versions => [http3, http2]}, Config),
+    ?assertEqual(http3, pool_version(Port)),
+    ok = stop_pool(),
+    ok = stop_server(Server).
+
+pool_quic_first_falls_back_to_tcp_at_once(Config) ->
+    Port = ?config(port, Config),
+    Server = start_server(Port, [http1_1, http2], Config),
+    Slow = #{versions => [http3, http2], reconnect_backoff_base => 60000},
+    ok = start_pool(Port, Slow, Config),
+    ?assertEqual(http2, pool_version(Port)),
+    ok = stop_pool(),
+    ok = stop_server(Server).
+
+pool_keeps_the_first_handshake(Config) ->
+    Port = ?config(port, Config),
+    Tcp = start_server(Port, [http1_1, http2], Config),
+    ok = start_pool(Port, #{versions => [http3, http2], max_streams_per_connection => 2}, Config),
+    ?assertEqual(http2, pool_version(Port)),
+    Quic = start_server(Port, [http3], [{server_name, quic_server} | Config]),
+    ?assertEqual([http2, http2, http2], [pool_version(Port) || _ <- lists:seq(1, 3)]),
+    ok = stop_pool(),
+    ok = stop_server(Quic),
+    ok = stop_server(Tcp).
+
+pool_selects_again_when_empty(Config) ->
+    Port = ?config(port, Config),
+    Tcp = start_server(Port, [http1_1, http2], Config),
+    ok = start_pool(Port, #{versions => [http3, http2]}, Config),
+    ?assertEqual(http2, pool_version(Port)),
+    Quic = start_server(Port, [http3], [{server_name, quic_server} | Config]),
+    [Conn] = pool_connections(),
+    MonRef = monitor(process, Conn),
+    exit(Conn, kill),
+    receive
+        {'DOWN', MonRef, process, Conn, killed} -> ok
+    after ?WAIT_MS -> ct:fail(connection_did_not_exit)
+    end,
+    ok = wait_forgotten(Conn, erlang:monotonic_time(millisecond) + ?WAIT_MS),
+    ?assertEqual(http3, pool_version(Port)),
+    ok = stop_pool(),
+    ok = stop_server(Quic),
+    ok = stop_server(Tcp).
+
+pool_failed_round_counts_one_failure(Config) ->
+    Port = ?config(port, Config),
+    {ok, Udp} = gen_udp:open(Port, [binary, {active, false}]),
+    Slow = #{versions => [http3, http2], reconnect_backoff_base => 60000},
+    ok = nhttpc_log_capture:attach(connect_failed),
+    ok = start_pool(Port, Slow, Config),
+    Failures = connect_failures(2),
+    ok = nhttpc_log_capture:detach(),
+    ?assertMatch([_, _], Failures),
+    ?assertEqual(1, consecutive_failures()),
+    ok = stop_pool(),
+    ok = gen_udp:close(Udp).
+
+%%%-----------------------------------------------------------------------------
 %%% HELPERS
 %%%-----------------------------------------------------------------------------
+
+start_pool(Port, Extra, Config) ->
+    {ok, Sup} = nhttpc_pool_sup:start_link(
+        order_pool,
+        maps:merge(
+            #{
+                host => <<"127.0.0.1">>,
+                port => Port,
+                tls => #{cacertfile => ?config(cacertfile, Config)},
+                size => 1,
+                max_overflow => 0,
+                reconnect_backoff_base => 50,
+                reconnect_backoff_max => 200,
+                timeouts => #{connect => 1000, checkout => 10000}
+            },
+            Extra
+        )
+    ),
+    unlink(Sup),
+    ok.
+
+stop_pool() ->
+    nhttpc_pool_sup:stop(order_pool).
+
+pool_version(Port) ->
+    {ok, #{status := 200, body := Body}} =
+        nhttpc:get(url(Port, <<"/alt-svc">>), #{via => {pool, order_pool}}),
+    body_version(Body).
+
+pool_connections() ->
+    ConnEts = element(4, persistent_term:get({nhttpc_pool, order_pool})),
+    [Pid || {Pid, _Protocol, _State, _Slots} <- ets:tab2list(ConnEts)].
+
+consecutive_failures() ->
+    Mgr = nhttpc_pool:manager(order_pool),
+    element(record_position(nhttpc_pool, state, consecutive_failures), sys:get_state(Mgr)).
+
+record_position(Module, Record, Field) ->
+    {Module, Beam, _File} = code:get_object_code(Module),
+    {ok, {Module, [{abstract_code, {_Version, Forms}}]}} = beam_lib:chunks(Beam, [abstract_code]),
+    [Fields] = [Fs || {attribute, _Anno, record, {Name, Fs}} <- Forms, Name =:= Record],
+    Names = [field_name(F) || F <- Fields],
+    length(lists:takewhile(fun(Name) -> Name =/= Field end, Names)) + 2.
+
+field_name({record_field, _, {atom, _, Name}}) -> Name;
+field_name({record_field, _, {atom, _, Name}, _Default}) -> Name;
+field_name({typed_record_field, Field, _Type}) -> field_name(Field).
+
+wait_forgotten(Conn, Deadline) ->
+    case {lists:member(Conn, pool_connections()), erlang:monotonic_time(millisecond) < Deadline} of
+        {false, _} -> ok;
+        {true, true} -> wait_forgotten(Conn, Deadline);
+        {true, false} -> ct:fail({still_in_pool, Conn})
+    end.
+
+connect_failures(0) ->
+    [];
+connect_failures(Count) ->
+    case nhttpc_log_capture:reports(?WAIT_MS) of
+        [] -> ct:fail(no_connect_failure);
+        Reports -> Reports ++ connect_failures(max(0, Count - length(Reports)))
+    end.
 
 start_server(Port, Versions, Config) ->
     {ok, Server} = nhttp:start_link(?config(server_name, Config), #{

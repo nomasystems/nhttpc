@@ -53,7 +53,7 @@ rule.
 %%%-----------------------------------------------------------------------------
 -export([
     alpn/1,
-    h3_discovery/1,
+    http3_mode/1,
     max_streams_per_connection/1,
     pool_transport/1,
     request_transport/2,
@@ -287,16 +287,13 @@ validate_tls_versions(_Opts) ->
     ok.
 
 -doc """
-True when a pool with these options learns HTTP/3 from the `Alt-Svc`
-field of its responses: `versions` puts `http3` first, and a TCP version
-follows it. Such a pool opens its first connection over TCP.
+How a pool with these options finds HTTP/3: `direct`, the default,
+connects over QUIC in the order of `versions`. `alt_svc` connects over
+TCP and moves to the HTTP/3 alternative that the origin advertises.
 """.
--spec h3_discovery(map()) -> boolean().
-h3_discovery(Opts) ->
-    case versions(Opts) of
-        [http3 | Rest] -> lists:any(fun(Version) -> Version =/= http3 end, Rest);
-        _Versions -> false
-    end.
+-spec http3_mode(map()) -> nhttpc:http3_mode().
+http3_mode(Opts) ->
+    maps:get(http3, Opts, direct).
 
 -doc """
 Versions list with default `[http2, http1_1]`. Use `versions/2` to

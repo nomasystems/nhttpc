@@ -238,6 +238,7 @@ start_pool(Port, Extra, Config) ->
                 host => <<"127.0.0.1">>,
                 port => Port,
                 versions => [http3, http2],
+                http3 => alt_svc,
                 tls => #{cacertfile => ?config(cacertfile, Config)},
                 size => 1,
                 max_overflow => 0,
