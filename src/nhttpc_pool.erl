@@ -190,9 +190,10 @@ A fresh alternative moves the pool to QUIC (RFC 7838 Section 2.4). The
 manager opens one QUIC connection, above `size + max_overflow` when the
 pool is full, so the pool keeps its capacity until QUIC works. When it
 is ready, the manager retires the least busy TCP connection with
-`retire/1`, which drains it as a rotation does. The top-up opens its
-replacement over QUIC, and the next TCP connection retires when no
-connection is pending. A busy HTTP/1.1 connection retires at its
+`retire/1`, which drains it as a rotation does, and opens its
+replacement over QUIC. The next TCP connection retires when that
+replacement is ready, and the last one needs none, so the pool keeps its
+size. A busy HTTP/1.1 connection retires at its
 checkin. An alternative that expires or is cleared moves nothing: new
 connections use TCP, and the QUIC connections stay open.
 
@@ -1459,7 +1460,7 @@ forget_pending(ConnPid, Reason, #state{pending_conns = Pending} = State) ->
                 pending_transport = PendingTransport,
                 monitor_to_pid = maps:remove(MonRef, State#state.monitor_to_pid)
             },
-            pending_exit(Transport, exit_kind(Reason), Reason, State1)
+            migrate(pending_exit(Transport, exit_kind(Reason), Reason, State1))
     end.
 
 -spec pending_exit(nhttpc_opts:transport(), failure | clean, term(), #state{}) -> #state{}.
@@ -1548,9 +1549,9 @@ connections live on.
 The move opens one connection of the target transport first, above the
 `size + max_overflow` cap when the pool is full, so the pool never loses
 capacity before the transport proves itself. Once it is ready, the pool
-retires one connection of the other transport. The replacement that the
-top-up opens uses the target transport, and the next connection retires
-when no connection is pending.
+retires one connection of the other transport and opens its replacement
+on the target transport. The next connection retires when no connection
+is pending.
 """.
 -spec migrate(#state{}) -> #state{}.
 migrate(#state{discovery = off} = State) ->
@@ -1580,7 +1581,7 @@ move_toward(Target, #state{connections = Conns, pending_conns = Pending} = State
         {[], [_ | _], 0} ->
             started_or_unchanged(start_tracked_connection(State), State);
         {[_ | _], [_ | _], 0} ->
-            retire_connection(least_busy(Others), State)
+            retire_connection(least_busy(Others), length(Others), State)
     end.
 
 -spec conn_transport(#conn_info{}) -> nhttpc_opts:transport().
@@ -1596,21 +1597,33 @@ least_busy(Candidates) ->
     {Pid, Info}.
 
 -doc """
-Retire one connection of a move: the pool counts it as draining at once,
-so the top-up opens its replacement, and the connection serves what is
-in flight before it exits. A busy HTTP/1.1 connection retires at its
-checkin, because the caller that holds it has not sent its request yet
-for all the pool knows.
+Retire one connection of a move and open its replacement on the target
+transport, so the pool keeps its size whatever its `conn_target`. The
+connection on the target transport that opened the move stands in for
+the last connection to retire, which gets no replacement. The pool counts
+the retired connection as draining at once, and the connection serves
+what is in flight before it exits. A busy HTTP/1.1 connection retires at
+its checkin, because the caller that holds it has not sent its request
+yet for all the pool knows. The next connection retires when the
+replacement is ready.
 """.
--spec retire_connection({pid(), #conn_info{}}, #state{}) -> #state{}.
-retire_connection({Pid, Info}, #state{connections = Conns, idle_h1_conns = Idle} = State) ->
+-spec retire_connection({pid(), #conn_info{}}, pos_integer(), #state{}) -> #state{}.
+retire_connection(
+    {Pid, Info}, Remaining, #state{connections = Conns, idle_h1_conns = Idle} = State
+) ->
     State1 = State#state{
         connections = Conns#{Pid => Info#conn_info{draining = true}},
         idle_h1_conns = maps:remove(Pid, Idle)
     },
     rebuild_multiplexed_tuple(State1),
     ok = send_retire(Info, maps:is_key(Pid, Idle)),
-    migrate(top_up_connections(State1)).
+    replace_retired(Remaining, State1).
+
+-spec replace_retired(pos_integer(), #state{}) -> #state{}.
+replace_retired(1, State) ->
+    State;
+replace_retired(_Remaining, State) ->
+    started_or_unchanged(start_tracked_connection(State), State).
 
 -spec send_retire(#conn_info{}, boolean()) -> ok.
 send_retire(#conn_info{pid = Pid, protocol = http3}, _Idle) ->
@@ -2782,7 +2795,7 @@ sweep_connections(
         ready_count = max(0, State#state.ready_count - length(ToClose))
     },
     rebuild_multiplexed_tuple(NewState),
-    replace_closed_connections(length(ToClose), NewState).
+    replace_closed_connections(length(ToClose), select_again_when_empty(NewState)).
 
 %%%-----------------------------------------------------------------------------
 %% INTERNAL: HELPERS

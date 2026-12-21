@@ -39,6 +39,7 @@ takes two ports, so the alternative is on another port than the origin.
     first_connection_uses_tcp/1,
     advertised_alternative_moves_the_pool_to_quic/1,
     every_connection_moves_to_quic/1,
+    grown_pack_pool_moves_every_connection/1,
     alternative_on_another_host_is_ignored/1,
     stale_alternative_is_ignored/1,
     clear_keeps_the_quic_connections/1,
@@ -61,6 +62,7 @@ all() ->
         first_connection_uses_tcp,
         advertised_alternative_moves_the_pool_to_quic,
         every_connection_moves_to_quic,
+        grown_pack_pool_moves_every_connection,
         alternative_on_another_host_is_ignored,
         stale_alternative_is_ignored,
         clear_keeps_the_quic_connections,
@@ -91,6 +93,10 @@ end_per_suite(_Config) ->
 
 init_per_testcase(advertised_alternative_moves_the_pool_to_quic, Config) ->
     {Server, TcpPort, QuicPort} = start_server(0, Config),
+    [{server, Server}, {tcp_port, TcpPort}, {quic_port, QuicPort} | Config];
+init_per_testcase(grown_pack_pool_moves_every_connection, Config) ->
+    Extra = #{h2_settings => #{max_concurrent_streams => 1}},
+    {Server, TcpPort, QuicPort} = start_server(free_port(), Extra, Config),
     [{server, Server}, {tcp_port, TcpPort}, {quic_port, QuicPort} | Config];
 init_per_testcase(_Case, Config) ->
     {Server, TcpPort, QuicPort} = start_server(free_port(), Config),
@@ -125,9 +131,27 @@ every_connection_moves_to_quic(Config) ->
     TcpPort = ?config(tcp_port, Config),
     ok = start_pool(TcpPort, #{size => 3, stream_selection => spread}, Config),
     ok = wait_until(fun() -> length(connections(http2)) =:= 3 end),
-    ?assertMatch({http2, _, _}, probe(TcpPort, [])),
+    Mgr = nhttpc_pool:manager(discovery_pool),
+    1 = erlang:trace(Mgr, true, [send, 'receive']),
+    Loader = start_loader(TcpPort),
     ok = wait_moved(http3, 3),
+    Results = stop_loader(Loader),
+    1 = erlang:trace(Mgr, false, [send, 'receive']),
+    ?assertEqual([], [R || R <- Results, R =/= ok]),
+    ?assertMatch([_, _ | _], Results),
+    ?assertEqual([], back_to_back_retires(move_events(Mgr))),
     ?assertMatch({http3, _, _}, probe(TcpPort, [])).
+
+grown_pack_pool_moves_every_connection(Config) ->
+    TcpPort = ?config(tcp_port, Config),
+    ok = start_pool(TcpPort, #{size => 3}, Config),
+    Slow = <<"https://127.0.0.1:", (integer_to_binary(TcpPort))/binary, "/slow/300">>,
+    Callers = [
+        spawn_monitor(fun() -> exit(nhttpc:get(Slow, #{via => {pool, discovery_pool}})) end)
+     || _ <- lists:seq(1, 3)
+    ],
+    ?assertEqual([200, 200, 200], [slow_status(Caller) || Caller <- Callers]),
+    ok = wait_moved(http3, 3).
 
 alternative_on_another_host_is_ignored(Config) ->
     TcpPort = ?config(tcp_port, Config),
@@ -286,12 +310,21 @@ tcp_connect_failure_keeps_discovery(Config) ->
 %%%-----------------------------------------------------------------------------
 
 start_server(Port, Config) ->
-    {ok, Server} = nhttp:start_link(discovery_server, #{
-        port => Port,
-        handler => nhttp_test_handler,
-        versions => [http1_1, http2, http3],
-        tls => #{certfile => ?config(certfile, Config), keyfile => ?config(keyfile, Config)}
-    }),
+    start_server(Port, #{}, Config).
+
+start_server(Port, Extra, Config) ->
+    {ok, Server} = nhttp:start_link(
+        discovery_server,
+        maps:merge(
+            #{
+                port => Port,
+                handler => nhttp_test_handler,
+                versions => [http1_1, http2, http3],
+                tls => #{certfile => ?config(certfile, Config), keyfile => ?config(keyfile, Config)}
+            },
+            Extra
+        )
+    ),
     unlink(Server),
     {ok, TcpPort} = nhttp:get_port(Server, tcp),
     {ok, QuicPort} = nhttp:get_port(Server, quic),
@@ -350,6 +383,53 @@ h3_value(Port, Parameters) ->
 
 authority(Port) ->
     <<"127.0.0.1:", (integer_to_binary(Port))/binary>>.
+
+slow_status({Pid, MRef}) ->
+    receive
+        {'DOWN', MRef, process, Pid, {ok, #{status := Status}}} -> Status;
+        {'DOWN', MRef, process, Pid, Other} -> ct:fail("slow request: ~p", [Other])
+    after ?WAIT_MS -> ct:fail("slow request did not end")
+    end.
+
+start_loader(Port) ->
+    Test = self(),
+    spawn_link(fun() -> load(Port, Test, []) end).
+
+load(Port, Test, Acc) ->
+    receive
+        stop -> Test ! {loaded, self(), Acc}
+    after 0 ->
+        Result =
+            case get(Port, []) of
+                {ok, #{status := 200}} -> ok;
+                Other -> Other
+            end,
+        load(Port, Test, [Result | Acc])
+    end.
+
+stop_loader(Loader) ->
+    Loader ! stop,
+    receive
+        {loaded, Loader, Results} -> Results
+    after ?WAIT_MS -> ct:fail("the loader did not stop")
+    end.
+
+move_events(Mgr) ->
+    receive
+        {trace, Mgr, send, '$nhttpc_retire', _Conn} ->
+            [retire | move_events(Mgr)];
+        {trace, Mgr, 'receive', {'$gen_cast', {connection_ready, _Conn, _Protocol, _Max}}} ->
+            [ready | move_events(Mgr)];
+        {trace, Mgr, _Kind, _Msg} ->
+            move_events(Mgr);
+        {trace, Mgr, _Kind, _Msg, _To} ->
+            move_events(Mgr)
+    after 0 -> []
+    end.
+
+back_to_back_retires([retire, retire | _] = Events) -> Events;
+back_to_back_retires([_Event | Rest]) -> back_to_back_retires(Rest);
+back_to_back_retires([]) -> [].
 
 detach_capture(true) -> nhttpc_log_capture:detach();
 detach_capture(false) -> ok.
