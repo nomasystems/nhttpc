@@ -50,6 +50,7 @@ and at the exit of the owner, which this process monitors.
     cancel/2,
     info/2,
     ping/2,
+    retire/1,
     send_async/3,
     send_async/4,
     start_link/1,
@@ -198,6 +199,16 @@ info(ConnPid, Timeout) ->
 -spec ping(pid(), timeout()) -> pong | {error, nhttpc_error:any_reason()}.
 ping(ConnPid, Timeout) ->
     call(ConnPid, ping, Timeout).
+
+-doc """
+Retire the connection: it takes no new request, serves the requests in
+flight and exits `normal`. The pool sends it to move its connections to
+another transport.
+""".
+-spec retire(pid()) -> ok.
+retire(ConnPid) ->
+    ConnPid ! '$nhttpc_retire',
+    ok.
 
 -spec send_async(pid(), nhttp_lib:request(), pid()) -> {ok, reference()}.
 send_async(ConnPid, Request, CallerPid) ->
@@ -622,6 +633,8 @@ ready_loop(#h3_data{parent = Parent, socket = Socket} = Data) ->
         {'$nhttpc_cancel', Ref, From} ->
             Data1 = handle_unified_cancel(Ref, From, Data),
             ready_loop(Data1);
+        '$nhttpc_retire' ->
+            maybe_state_transition_ready(start_retire(Data));
         {'$call', From, wait_ready} ->
             reply(From, ok),
             ready_loop(Data);
@@ -687,6 +700,8 @@ draining_loop(#h3_data{parent = Parent, socket = Socket} = Data) ->
         {'$nhttpc_cancel', Ref, From} ->
             Data1 = handle_unified_cancel(Ref, From, Data),
             draining_loop(Data1);
+        '$nhttpc_retire' ->
+            draining_loop(Data);
         {'$call', From, wait_ready} ->
             reply(From, {error, draining}),
             draining_loop(Data);
@@ -2018,6 +2033,16 @@ observe_alt_svc(Status, Headers, #h3_data{alt_svc = Tracker, pool_mgr = PoolMgr}
             ok = nhttpc_pool:alt_svc(PoolMgr, Event),
             Data#h3_data{alt_svc = Tracker1}
     end.
+
+-doc """
+Stop admitting streams and tell the pool, as a GOAWAY from the peer
+does. The connection serves its requests in flight and exits `normal`.
+""".
+-spec start_retire(#h3_data{}) -> #h3_data{}.
+start_retire(Data) ->
+    ok = stop_admitting_streams(Data#h3_data.stream_slots),
+    ok = notify_pool_draining(Data),
+    Data#h3_data{goaway_received = true}.
 
 -spec stop_admitting_streams(nhttpc_stream_slots:slots() | undefined) -> ok.
 stop_admitting_streams(undefined) -> ok;

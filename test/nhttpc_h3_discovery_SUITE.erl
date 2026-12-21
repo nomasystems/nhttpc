@@ -1,8 +1,8 @@
 -module(nhttpc_h3_discovery_SUITE).
 
 -moduledoc """
-HTTP/3 endpoint discovery in a pool whose `versions` puts `http3` first,
-with a TCP version after it.
+HTTP/3 endpoint discovery in a pool with `http3 => alt_svc`, whose
+`versions` puts `http3` first, with a TCP version after it.
 
 The server is one nhttp listener for HTTP/1.1, HTTP/2 and HTTP/3. With
 `port => 0` its TCP and UDP ports differ, and it advertises
@@ -10,14 +10,18 @@ The server is one nhttp listener for HTTP/1.1, HTTP/2 and HTTP/3. With
 `nhttp_test_handler` overrides the field and reports the version, the
 authority and the `alt-used` field of each request.
 
-A pool with `max_streams_per_connection => N` drains its connection when
-the Nth stream opens and opens the replacement at once. The cases use
-that to make the pool open its next connection at a known point.
+A fresh alternative moves the pool to QUIC: one QUIC connection opens
+next to the TCP connections, and the TCP connections retire one at a
+time after it is ready. The cases wait on the connection table of the
+pool for the end of the move. A pool with
+`max_streams_per_connection => N` drains its connection when the Nth
+stream opens and opens the replacement at once. The cases that must see
+a new connection without a move use that.
 
 Every case but one starts the server on one port number for TCP and UDP,
 so a pool that connected with QUIC before any `Alt-Svc` would succeed and
-the case would see it. `advertised_alternative_opens_quic` takes two
-ports, so the alternative is on another port than the origin.
+the case would see it. `advertised_alternative_moves_the_pool_to_quic`
+takes two ports, so the alternative is on another port than the origin.
 """.
 
 -include_lib("common_test/include/ct.hrl").
@@ -33,27 +37,40 @@ ports, so the alternative is on another port than the origin.
 
 -export([
     first_connection_uses_tcp/1,
-    advertised_alternative_opens_quic/1,
+    advertised_alternative_moves_the_pool_to_quic/1,
+    every_connection_moves_to_quic/1,
     alternative_on_another_host_is_ignored/1,
     stale_alternative_is_ignored/1,
-    clear_empties_the_cache/1,
+    clear_keeps_the_quic_connections/1,
+    expired_alternative_keeps_the_quic_connections/1,
     quic_connect_failure_is_sticky/1,
+    empty_pool_forgets_the_quic_failure/1,
     misdirected_request_on_quic_is_sticky/1,
+    misdirected_request_moves_the_pool_back_to_tcp/1,
     http1_connection_reads_alt_svc/1,
+    busy_http1_connection_retires_at_checkin/1,
     alt_svc_on_quic_is_authoritative/1,
     tcp_connect_failure_keeps_discovery/1
 ]).
 
+-define(WAIT_MS, 5000).
+-define(POLL_MS, 10).
+
 all() ->
     [
         first_connection_uses_tcp,
-        advertised_alternative_opens_quic,
+        advertised_alternative_moves_the_pool_to_quic,
+        every_connection_moves_to_quic,
         alternative_on_another_host_is_ignored,
         stale_alternative_is_ignored,
-        clear_empties_the_cache,
+        clear_keeps_the_quic_connections,
+        expired_alternative_keeps_the_quic_connections,
         quic_connect_failure_is_sticky,
+        empty_pool_forgets_the_quic_failure,
         misdirected_request_on_quic_is_sticky,
+        misdirected_request_moves_the_pool_back_to_tcp,
         http1_connection_reads_alt_svc,
+        busy_http1_connection_retires_at_checkin,
         alt_svc_on_quic_is_authoritative,
         tcp_connect_failure_keeps_discovery
     ].
@@ -72,7 +89,7 @@ init_per_suite(Config) ->
 end_per_suite(_Config) ->
     ok.
 
-init_per_testcase(advertised_alternative_opens_quic, Config) ->
+init_per_testcase(advertised_alternative_moves_the_pool_to_quic, Config) ->
     {Server, TcpPort, QuicPort} = start_server(0, Config),
     [{server, Server}, {tcp_port, TcpPort}, {quic_port, QuicPort} | Config];
 init_per_testcase(_Case, Config) ->
@@ -81,6 +98,7 @@ init_per_testcase(_Case, Config) ->
 
 end_per_testcase(_Case, Config) ->
     _ = nhttpc_pool_sup:stop(discovery_pool),
+    ok = detach_capture(lists:member(nhttpc_log_capture, logger:get_handler_ids())),
     ok = stop_server(?config(server, Config)).
 
 %%%-----------------------------------------------------------------------------
@@ -92,16 +110,24 @@ first_connection_uses_tcp(Config) ->
     ok = start_pool(TcpPort, #{}, Config),
     ?assertEqual({http2, authority(TcpPort), <<"none">>}, probe(TcpPort, [])).
 
-advertised_alternative_opens_quic(Config) ->
+advertised_alternative_moves_the_pool_to_quic(Config) ->
     TcpPort = ?config(tcp_port, Config),
     QuicPort = ?config(quic_port, Config),
-    ok = start_pool(TcpPort, #{max_streams_per_connection => 2}, Config),
+    ok = start_pool(TcpPort, #{}, Config),
     ?assertMatch({http2, _, _}, probe(TcpPort, [])),
-    ?assertMatch({http2, _, _}, probe(TcpPort, [])),
+    ok = wait_moved(http3, 1),
     ?assertEqual(
         {http3, authority(TcpPort), authority(QuicPort)},
         probe(TcpPort, [])
     ).
+
+every_connection_moves_to_quic(Config) ->
+    TcpPort = ?config(tcp_port, Config),
+    ok = start_pool(TcpPort, #{size => 3, stream_selection => spread}, Config),
+    ok = wait_until(fun() -> length(connections(http2)) =:= 3 end),
+    ?assertMatch({http2, _, _}, probe(TcpPort, [])),
+    ok = wait_moved(http3, 3),
+    ?assertMatch({http3, _, _}, probe(TcpPort, [])).
 
 alternative_on_another_host_is_ignored(Config) ->
     TcpPort = ?config(tcp_port, Config),
@@ -122,33 +148,70 @@ stale_alternative_is_ignored(Config) ->
     ?assertMatch({http2, _, _}, probe(TcpPort, Params)),
     ?assertMatch({http2, _, _}, probe(TcpPort, Params)).
 
-clear_empties_the_cache(Config) ->
+clear_keeps_the_quic_connections(Config) ->
     TcpPort = ?config(tcp_port, Config),
-    Clear = [{<<"value">>, <<"clear">>}],
-    ok = start_pool(TcpPort, #{max_streams_per_connection => 3}, Config),
+    ok = start_pool(TcpPort, #{}, Config),
     ?assertMatch({http2, _, _}, probe(TcpPort, [])),
-    ?assertMatch({http2, _, _}, probe(TcpPort, Clear)),
-    ?assertMatch({http2, _, _}, probe(TcpPort, Clear)),
-    ?assertMatch({http2, _, _}, probe(TcpPort, Clear)).
+    ok = wait_moved(http3, 1),
+    [QuicConn] = connections(http3),
+    ?assertMatch({http3, _, _}, probe(TcpPort, [{<<"value">>, <<"clear">>}])),
+    ?assertMatch({http3, _, _}, probe(TcpPort, [])),
+    ?assertEqual([{QuicConn, idle}], connection_states(http3)).
+
+expired_alternative_keeps_the_quic_connections(Config) ->
+    TcpPort = ?config(tcp_port, Config),
+    Short = [{<<"value">>, h3_value(?config(quic_port, Config), <<"; ma=2">>)}],
+    ok = start_pool(TcpPort, #{}, Config),
+    ?assertMatch({http2, _, _}, probe(TcpPort, Short)),
+    ok = wait_moved(http3, 1),
+    [QuicConn] = connections(http3),
+    receive
+    after 2100 -> ok
+    end,
+    ?assertMatch({http3, _, _}, probe(TcpPort, [])),
+    ?assertEqual([{QuicConn, idle}], connection_states(http3)),
+    ok = kill_and_forget(QuicConn),
+    ?assertMatch({http2, _, _}, probe(TcpPort, [])).
 
 quic_connect_failure_is_sticky(Config) ->
     TcpPort = ?config(tcp_port, Config),
     {ok, Silent} = gen_udp:open(0, [binary, {active, false}]),
     {ok, SilentPort} = inet:port(Silent),
     Dead = [{<<"value">>, h3_value(SilentPort, <<>>)}],
-    ok = start_pool(TcpPort, #{max_streams_per_connection => 2}, Config),
+    ok = start_pool(TcpPort, #{}, Config),
+    ok = nhttpc_log_capture:attach(connect_failed),
     ?assertMatch({http2, _, _}, probe(TcpPort, Dead)),
-    ?assertMatch({http2, _, _}, probe(TcpPort, Dead)),
+    [TcpConn] = connections(http2),
+    ?assertMatch([#{transport := quic}], nhttpc_log_capture:reports(?WAIT_MS)),
+    ok = nhttpc_log_capture:detach(),
     ?assertMatch({http2, _, _}, probe(TcpPort, [])),
     ?assertMatch({http2, _, _}, probe(TcpPort, [])),
     ?assertMatch({http2, _, _}, probe(TcpPort, [])),
+    ?assertEqual([{TcpConn, idle}], connection_states(http2)),
+    ?assertEqual([], connections(http3)),
     ok = gen_udp:close(Silent).
+
+empty_pool_forgets_the_quic_failure(Config) ->
+    TcpPort = ?config(tcp_port, Config),
+    {ok, Silent} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, SilentPort} = inet:port(Silent),
+    ok = start_pool(TcpPort, #{}, Config),
+    ok = nhttpc_log_capture:attach(connect_failed),
+    ?assertMatch({http2, _, _}, probe(TcpPort, [{<<"value">>, h3_value(SilentPort, <<>>)}])),
+    ?assertMatch([#{transport := quic}], nhttpc_log_capture:reports(?WAIT_MS)),
+    ok = nhttpc_log_capture:detach(),
+    ok = gen_udp:close(Silent),
+    [TcpConn] = connections(http2),
+    ok = kill_and_forget(TcpConn),
+    ?assertMatch({http2, _, _}, probe(TcpPort, [])),
+    ok = wait_moved(http3, 1),
+    ?assertMatch({http3, _, _}, probe(TcpPort, [])).
 
 misdirected_request_on_quic_is_sticky(Config) ->
     TcpPort = ?config(tcp_port, Config),
-    ok = start_pool(TcpPort, #{max_streams_per_connection => 2}, Config),
+    ok = start_pool(TcpPort, #{}, Config),
     ?assertMatch({http2, _, _}, probe(TcpPort, [])),
-    ?assertMatch({http2, _, _}, probe(TcpPort, [])),
+    ok = wait_moved(http3, 1),
     ?assertMatch(
         {ok, #{status := 421, body := <<"http3 ", _/binary>>}},
         get(TcpPort, [{<<"status">>, <<"421">>}])
@@ -157,48 +220,64 @@ misdirected_request_on_quic_is_sticky(Config) ->
     ?assertMatch({http2, _, _}, probe(TcpPort, [])),
     ?assertMatch({http2, _, _}, probe(TcpPort, [])).
 
+misdirected_request_moves_the_pool_back_to_tcp(Config) ->
+    TcpPort = ?config(tcp_port, Config),
+    ok = start_pool(TcpPort, #{size => 2, stream_selection => spread}, Config),
+    ?assertMatch({http2, _, _}, probe(TcpPort, [])),
+    ok = wait_moved(http3, 2),
+    ?assertMatch(
+        {ok, #{status := 421, body := <<"http3 ", _/binary>>}},
+        get(TcpPort, [{<<"status">>, <<"421">>}])
+    ),
+    ok = wait_moved(http2, 2),
+    ?assertMatch({http2, _, _}, probe(TcpPort, [])).
+
 http1_connection_reads_alt_svc(Config) ->
     TcpPort = ?config(tcp_port, Config),
     ok = start_pool(TcpPort, #{versions => [http3, http1_1]}, Config),
-    ok = nhttpc_pool:wait_ready(nhttpc_pool:manager(discovery_pool), 5000),
-    [TcpConn] = connections(http1_1),
-    MRef = erlang:monitor(process, TcpConn),
-    Url = <<"https://127.0.0.1:", (integer_to_binary(TcpPort))/binary, "/close-connection">>,
-    ?assertMatch({ok, #{status := 200}}, nhttpc:get(Url, #{via => {pool, discovery_pool}})),
+    ?assertMatch({http1_1, _, _}, probe(TcpPort, [])),
+    ok = wait_moved(http3, 1),
+    ?assertMatch({http3, _, _}, probe(TcpPort, [])).
+
+busy_http1_connection_retires_at_checkin(Config) ->
+    TcpPort = ?config(tcp_port, Config),
+    ok = start_pool(TcpPort, #{versions => [http3, http1_1], size => 2}, Config),
+    Mgr = nhttpc_pool:manager(discovery_pool),
+    ok = nhttpc_pool:wait_ready(Mgr, ?WAIT_MS),
+    {ok, Held} = nhttpc_pool:checkout(Mgr, ?WAIT_MS),
+    ?assertMatch({http1_1, _, _}, probe(TcpPort, [])),
+    ok = wait_until(fun() -> length(connections(http3)) =:= 2 end),
+    ?assertEqual([Held], connections(http1_1)),
+    MRef = erlang:monitor(process, Held),
+    ok = nhttpc_pool:checkin(Mgr, Held),
     receive
-        {'DOWN', MRef, process, TcpConn, _Reason} -> ok
-    after 5000 -> ct:fail("the TCP connection did not close")
+        {'DOWN', MRef, process, Held, normal} -> ok
+    after ?WAIT_MS -> ct:fail("the busy connection did not retire")
     end,
-    ok = wait_forgotten(TcpConn, erlang:monotonic_time(millisecond) + 5000),
+    ok = wait_moved(http3, 2),
     ?assertMatch({http3, _, _}, probe(TcpPort, [])).
 
 alt_svc_on_quic_is_authoritative(Config) ->
     TcpPort = ?config(tcp_port, Config),
-    ok = start_pool(TcpPort, #{max_streams_per_connection => 2}, Config),
+    ok = start_pool(TcpPort, #{}, Config),
     ?assertMatch({http2, _, _}, probe(TcpPort, [])),
-    ?assertMatch({http2, _, _}, probe(TcpPort, [])),
+    ok = wait_moved(http3, 1),
     ?assertMatch({http3, _, _}, probe(TcpPort, [{<<"value">>, <<"clear">>}])),
     [QuicConn] = connections(http3),
-    MRef = erlang:monitor(process, QuicConn),
-    exit(QuicConn, kill),
-    receive
-        {'DOWN', MRef, process, QuicConn, killed} -> ok
-    after 5000 -> ct:fail("the QUIC connection did not exit")
-    end,
-    ok = wait_forgotten(QuicConn, erlang:monotonic_time(millisecond) + 5000),
+    ok = kill_and_forget(QuicConn),
     ?assertMatch({http2, _, _}, probe(TcpPort, [])).
 
 tcp_connect_failure_keeps_discovery(Config) ->
     ok = stop_server(?config(server, Config)),
     Port = free_port(),
     ok = nhttpc_log_capture:attach(connect_failed),
-    ok = start_pool(Port, #{max_streams_per_connection => 2}, Config),
-    Failures = nhttpc_log_capture:reports(5000),
+    ok = start_pool(Port, #{}, Config),
+    Failures = nhttpc_log_capture:reports(?WAIT_MS),
     ok = nhttpc_log_capture:detach(),
     ?assertMatch([#{event := connect_failed} | _], Failures),
     {Server, Port, Port} = start_server(Port, Config),
     ?assertMatch({http2, _, _}, probe(Port, [])),
-    ?assertMatch({http2, _, _}, probe(Port, [])),
+    ok = wait_moved(http3, 1),
     ?assertMatch({http3, _, _}, probe(Port, [])),
     ok = stop_server(Server).
 
@@ -272,26 +351,59 @@ h3_value(Port, Parameters) ->
 authority(Port) ->
     <<"127.0.0.1:", (integer_to_binary(Port))/binary>>.
 
-wait_forgotten(Conn, Deadline) ->
-    ConnEts = element(4, persistent_term:get({nhttpc_pool, discovery_pool})),
-    case {ets:member(ConnEts, Conn), erlang:monotonic_time(millisecond) < Deadline} of
-        {false, _} ->
+detach_capture(true) -> nhttpc_log_capture:detach();
+detach_capture(false) -> ok.
+
+kill_and_forget(Conn) ->
+    MRef = erlang:monitor(process, Conn),
+    exit(Conn, kill),
+    receive
+        {'DOWN', MRef, process, Conn, killed} -> ok
+    after ?WAIT_MS -> ct:fail("~p did not exit", [Conn])
+    end,
+    wait_until(fun() -> not lists:member(Conn, all_connections()) end).
+
+wait_moved(Protocol, Count) ->
+    Other =
+        case Protocol of
+            http3 -> [http2, http1_1];
+            http2 -> [http3]
+        end,
+    wait_until(fun() ->
+        length(connections(Protocol)) =:= Count andalso
+            lists:all(fun(P) -> connections(P) =:= [] end, Other)
+    end).
+
+wait_until(Pred) ->
+    wait_until(Pred, erlang:monotonic_time(millisecond) + ?WAIT_MS).
+
+wait_until(Pred, Deadline) ->
+    case {Pred(), erlang:monotonic_time(millisecond) < Deadline} of
+        {true, _} ->
             _ = sys:get_state(nhttpc_pool:manager(discovery_pool)),
             ok;
-        {true, true} ->
+        {false, true} ->
             receive
-            after 10 -> wait_forgotten(Conn, Deadline)
+            after ?POLL_MS -> wait_until(Pred, Deadline)
             end;
-        {true, false} ->
-            ct:fail("the pool did not forget ~p", [Conn])
+        {false, false} ->
+            ct:fail("the pool never reached the state, connections ~p", [table()])
     end.
 
+table() ->
+    ets:tab2list(element(4, persistent_term:get({nhttpc_pool, discovery_pool}))).
+
+all_connections() ->
+    [Pid || {Pid, _P, _State, _Slots} <- table()].
+
 connections(Protocol) ->
-    ConnEts = element(4, persistent_term:get({nhttpc_pool, discovery_pool})),
+    [Pid || {Pid, _State} <- connection_states(Protocol)].
+
+connection_states(Protocol) ->
     Tag =
         case Protocol of
             http3 -> h3;
             http2 -> h2;
             http1_1 -> h1
         end,
-    [Pid || {Pid, P, _State, _Slots} <- ets:tab2list(ConnEts), P =:= Tag].
+    [{Pid, State} || {Pid, P, State, _Slots} <- table(), P =:= Tag].

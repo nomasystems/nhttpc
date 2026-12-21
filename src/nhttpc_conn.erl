@@ -115,6 +115,7 @@ socket with input unread, and the TCP reset that follows can drop them.
     info/2,
     open_stream/4,
     ping/2,
+    retire/1,
     retire_alias/1,
     send_async/3,
     send_async/4,
@@ -435,6 +436,17 @@ send_async(ConnPid, Request, CallerPid, Opts) ->
 -spec start_link(conn_opts()) -> {ok, pid()} | {error, nhttpc_error:any_reason()}.
 start_link(Opts) ->
     proc_lib:start_link(?MODULE, init, [{self(), Opts}]).
+
+-doc """
+Retire the connection: it takes no new request, serves the requests in
+flight and exits `normal`. HTTP/2 drains as a rotation does. An idle
+HTTP/1.1 connection closes at once. The pool sends it to move its
+connections to another transport.
+""".
+-spec retire(pid()) -> ok.
+retire(ConnPid) ->
+    ConnPid ! '$nhttpc_retire',
+    ok.
 
 -spec stop(pid()) -> ok.
 stop(ConnPid) ->
@@ -826,6 +838,8 @@ ready_loop(#conn_data{parent = Parent} = Data) ->
             ready_loop(handle_consume(Ref, Octets, Data));
         {'$nhttpc_upload', Ref, Piece} ->
             maybe_h2_state_transition_ready(handle_upload(Ref, Piece, Data));
+        '$nhttpc_retire' ->
+            retire_ready(Data);
         {'$call', From, wait_ready} ->
             reply(From, ok),
             ready_loop(Data);
@@ -906,6 +920,8 @@ draining_loop(#conn_data{parent = Parent} = Data) ->
             end;
         {timeout, TimerRef, exit_barrier} ->
             exit_when_drained(exit_barrier_timed_out(TimerRef, Data));
+        '$nhttpc_retire' ->
+            draining_loop(Data);
         drain_grace ->
             exit(normal);
         {stop, _From} ->
@@ -3552,6 +3568,23 @@ open_stream_error(max_streams_reached) ->
     stream_refused_reason();
 open_stream_error(connection_closing) ->
     stream_refused_reason().
+
+-doc """
+Leave the ready loop for a retire. HTTP/2 stops admitting streams and
+tells the pool, as a rotation does, and exits once drained. HTTP/1.1
+closes at once when idle, because the pool retires a busy HTTP/1.1
+connection only at its checkin, and drains its request otherwise.
+""".
+-spec retire_ready(#conn_data{}) -> no_return().
+retire_ready(#conn_data{protocol = http2} = Data) ->
+    ok = stop_admitting_streams(Data),
+    notify_pool_draining(Data),
+    maybe_h2_state_transition_ready(Data#conn_data{rotating = true});
+retire_ready(#conn_data{protocol = http1_1, current_request = undefined} = Data) ->
+    nhttp_sock:close(Data#conn_data.socket),
+    exit(normal);
+retire_ready(#conn_data{protocol = http1_1} = Data) ->
+    draining_loop(Data).
 
 -spec start_rotation(#conn_data{}) -> #conn_data{}.
 start_rotation(#conn_data{streams_opened = Opened} = Data) ->

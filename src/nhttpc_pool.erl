@@ -383,7 +383,8 @@ has no connection left, ready, draining or pending.
     transport :: transport_state(),
     pending_transport = #{} :: #{pid() => nhttpc_opts:transport()},
 
-    discovery = off :: off | {nhttpc_alt_svc:cache(), QuicConnOpts :: map()}
+    discovery = off :: off | {nhttpc_alt_svc:cache(), QuicConnOpts :: map()},
+    retreat = false :: boolean()
 }).
 
 -doc """
@@ -715,7 +716,7 @@ handle_call(_Request, _From, State) ->
 
 -spec handle_cast(term(), #state{}) -> {noreply, #state{}}.
 handle_cast({alt_svc, Event}, State) ->
-    {noreply, handle_alt_svc(Event, State)};
+    {noreply, migrate(alt_svc_event(Event, State))};
 handle_cast({checkin, ConnPid}, State) ->
     {noreply, do_checkin(ConnPid, State)};
 handle_cast({connection_ready, ConnPid, Protocol, _MaxStreams}, State) ->
@@ -952,7 +953,7 @@ do_checkin(ConnPid, #state{connections = Conns} = State) ->
             NewIdleH1 =
                 case Draining of
                     false -> (State#state.idle_h1_conns)#{ConnPid => true};
-                    true -> State#state.idle_h1_conns
+                    true -> retire_at_checkin(ConnPid, State#state.idle_h1_conns)
                 end,
             NewState = State#state{
                 connections = Conns#{ConnPid => NewInfo},
@@ -1451,7 +1452,7 @@ pending_exit(Transport, failure, _Reason, #state{transport = {selecting, [Transp
     reconnect_later(record_failure(State#state{transport = {selecting, Order}}));
 pending_exit(quic, failure, Reason, #state{discovery = {_Cache, _QuicConnOpts}} = State) ->
     State1 = record_exit(Reason, handle_alt_svc(quic_failed, State)),
-    reconnect_later(select_again_when_empty(State1));
+    reconnect_later(State1);
 pending_exit(_Transport, _Kind, Reason, State) ->
     reconnect_later(select_again_when_empty(record_exit(Reason, State))).
 
@@ -1483,15 +1484,132 @@ reconnect_later(State) ->
 
 -doc """
 Start the selection again from the first transport of `versions` when
-the pool has no connection left, ready, draining or pending.
+the pool has no connection left, ready, draining or pending. The pool
+also forgets a `quic_failed` of its old life, and keeps a fresh
+alternative, which its `ma` bounds (RFC 7838 Section 2.2). A failed
+QUIC connect that itself empties the pool does not come here, so its
+`quic_failed` holds.
 """.
 -spec select_again_when_empty(#state{}) -> #state{}.
 select_again_when_empty(
     #state{transport = {stuck, _Transport}, connections = Conns, pending_conns = Pending} = State
 ) when map_size(Conns) =:= 0, map_size(Pending) =:= 0 ->
-    State#state{transport = {selecting, State#state.transport_order}};
+    State#state{
+        transport = {selecting, State#state.transport_order},
+        discovery = forget_quic_failure(State#state.discovery),
+        retreat = false
+    };
 select_again_when_empty(State) ->
     State.
+
+-spec forget_quic_failure(off | {nhttpc_alt_svc:cache(), map()}) ->
+    off | {nhttpc_alt_svc:cache(), map()}.
+forget_quic_failure({quic_failed, QuicConnOpts}) -> {no_alternative, QuicConnOpts};
+forget_quic_failure(Discovery) -> Discovery.
+
+-doc """
+Record an `Alt-Svc` event that a connection reported. `quic_failed` comes
+from a 421 response on QUIC (RFC 7838 Section 6): the alternative does
+not serve the origin, so the pool moves its QUIC connections back to TCP.
+""".
+-spec alt_svc_event(nhttpc_alt_svc:event(), #state{}) -> #state{}.
+alt_svc_event(quic_failed, #state{discovery = {_Cache, _QuicConnOpts}} = State) ->
+    (handle_alt_svc(quic_failed, State))#state{retreat = true};
+alt_svc_event(Event, State) ->
+    handle_alt_svc(Event, State).
+
+-doc """
+Move the connections of a pool that discovers toward the transport its
+cache names (RFC 7838 Section 2.4). A fresh alternative moves them to
+QUIC. A 421 on QUIC moves them back to TCP. An expired or cleared
+alternative moves nothing: new connections use TCP, and the QUIC
+connections live on.
+
+The move opens one connection of the target transport first, above the
+`size + max_overflow` cap when the pool is full, so the pool never loses
+capacity before the transport proves itself. Once it is ready, the pool
+retires one connection of the other transport. The replacement that the
+top-up opens uses the target transport, and the next connection retires
+when no connection is pending.
+""".
+-spec migrate(#state{}) -> #state{}.
+migrate(#state{discovery = off} = State) ->
+    State;
+migrate(#state{drain = Drain} = State) when Drain =/= undefined ->
+    State;
+migrate(#state{conn_sup = undefined} = State) ->
+    State;
+migrate(#state{discovery = {Cache, _QuicConnOpts}, retreat = Retreat} = State) ->
+    case {nhttpc_alt_svc:pick(Cache, erlang:monotonic_time(millisecond)), Retreat} of
+        {{quic, _Port}, _Retreat} -> move_toward(quic, State);
+        {tcp, true} -> move_toward(tcp, State);
+        {tcp, false} -> State
+    end.
+
+-spec move_toward(nhttpc_opts:transport(), #state{}) -> #state{}.
+move_toward(Target, #state{connections = Conns, pending_conns = Pending} = State) ->
+    {OnTarget, Others} = lists:partition(
+        fun({_Pid, Info}) -> conn_transport(Info) =:= Target end,
+        [{Pid, Info} || Pid := #conn_info{draining = false} = Info <- Conns]
+    ),
+    case {OnTarget, Others, map_size(Pending)} of
+        {_OnTarget, [], _Pending} ->
+            State#state{retreat = false};
+        {_OnTarget, [_ | _], PendingCount} when PendingCount > 0 ->
+            State;
+        {[], [_ | _], 0} ->
+            started_or_unchanged(start_tracked_connection(State), State);
+        {[_ | _], [_ | _], 0} ->
+            retire_connection(least_busy(Others), State)
+    end.
+
+-spec conn_transport(#conn_info{}) -> nhttpc_opts:transport().
+conn_transport(#conn_info{protocol = http3}) -> quic;
+conn_transport(#conn_info{}) -> tcp.
+
+-spec least_busy([{pid(), #conn_info{}}, ...]) -> {pid(), #conn_info{}}.
+least_busy(Candidates) ->
+    {_Live, Pid, Info} = lists:min([
+        {live_stream_count(Info), Pid, Info}
+     || {Pid, Info} <- Candidates
+    ]),
+    {Pid, Info}.
+
+-doc """
+Retire one connection of a move: the pool counts it as draining at once,
+so the top-up opens its replacement, and the connection serves what is
+in flight before it exits. A busy HTTP/1.1 connection retires at its
+checkin, because the caller that holds it has not sent its request yet
+for all the pool knows.
+""".
+-spec retire_connection({pid(), #conn_info{}}, #state{}) -> #state{}.
+retire_connection({Pid, Info}, #state{connections = Conns, idle_h1_conns = Idle} = State) ->
+    State1 = State#state{
+        connections = Conns#{Pid => Info#conn_info{draining = true}},
+        idle_h1_conns = maps:remove(Pid, Idle)
+    },
+    rebuild_multiplexed_tuple(State1),
+    ok = send_retire(Info, maps:is_key(Pid, Idle)),
+    migrate(top_up_connections(State1)).
+
+-spec send_retire(#conn_info{}, boolean()) -> ok.
+send_retire(#conn_info{pid = Pid, protocol = http3}, _Idle) ->
+    nhttpc_h3_conn:retire(Pid);
+send_retire(#conn_info{pid = Pid, protocol = http2}, _Idle) ->
+    nhttpc_conn:retire(Pid);
+send_retire(#conn_info{pid = Pid}, true) ->
+    nhttpc_conn:retire(Pid);
+send_retire(#conn_info{}, false) ->
+    ok.
+
+-doc """
+Retire a draining HTTP/1.1 connection at its checkin instead of making
+it idle. Nothing checks it out again, so it only holds a socket.
+""".
+-spec retire_at_checkin(pid(), #{pid() => true}) -> #{pid() => true}.
+retire_at_checkin(ConnPid, Idle) ->
+    ok = nhttpc_conn:retire(ConnPid),
+    Idle.
 
 -doc """
 Forget a connection that exited, whatever the path: the `connection_error`
@@ -1616,7 +1734,7 @@ handle_connection_ready(
             rebuild_multiplexed_tuple(NewState),
             NewState1 = keep_transport(NewState),
             NewState2 = notify_ready_waiters(maybe_promote_conn_target(Protocol, NewState1)),
-            maybe_serve_waiters(NewState2);
+            maybe_serve_waiters(migrate(NewState2));
         Info ->
             NewInfo = Info#conn_info{
                 protocol = Protocol,
