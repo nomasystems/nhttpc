@@ -10,11 +10,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - HTTP/3: `nhttpc:open/2` opens HTTP/3 connections.
-- HTTP/3: the order of `versions` is the order of the connect attempts on
-  every path (RFC 9114 Section 3.1). `[http3, http2]` tries QUIC first,
-  `[http2, http3]` tries TCP first, and a failed connect tries the other
-  transport. A pool keeps the transport of its first handshake until it has
-  no connection left.
 - HTTP/3: the pool option `http3 => alt_svc` discovers HTTP/3 from the
   `Alt-Svc` field (RFC 7838). The pool starts on TCP and moves its
   connections to QUIC one at a time while the origin advertises `h3`. A
@@ -31,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- HTTP/3: the order of `versions` is the order of the connect attempts on
+  every path (RFC 9114 Section 3.1). `[http3, http2]` tries QUIC first,
+  `[http2, http3]` tries TCP first, and a failed connect tries the other
+  transport. Before, any `versions` with `http3` connected over QUIC only. A
+  pool keeps the transport of its first handshake until it has no
+  connection left.
 - `versions` with `http3` between two TCP versions give
   `{invalid_opts, interleaved_versions}`.
 - Require `nhttp_lib` 2.3.0, which requires `nquic` 1.3.0.
