@@ -844,6 +844,7 @@ init([]) ->
     file_reason/0,
     handle/0,
     handle_kind/0,
+    http3_mode/0,
     iterator/0,
     multipart_reason/0,
     on_data_fun/0,
@@ -967,6 +968,7 @@ init([]) ->
     timeouts => timeouts(),
     tls => tls_opts(),
     versions => [nhttp_lib:version()],
+    http3 => http3_mode(),
     headers => nhttp_lib:headers(),
     compress => boolean(),
     decompress => boolean(),
@@ -1009,6 +1011,7 @@ its checkout is exclusive.
     timeouts => timeouts(),
     tls => tls_opts(),
     versions => [nhttp_lib:version()],
+    http3 => http3_mode(),
     size => pos_integer(),
     max_overflow => non_neg_integer(),
     idle_timeout => timeout(),
@@ -1040,6 +1043,15 @@ fast path, least-loaded through the manager.
 HTTP/1.1 checkout is exclusive and ignores this option.
 """.
 -type stream_selection() :: pack | spread.
+
+-doc """
+How a pool finds HTTP/3. `direct`, the default, tries QUIC in the order of
+`versions` (RFC 9114 Section 3.1). `alt_svc` opens the first connection
+over TCP and moves to QUIC while the origin advertises `h3` in the
+`Alt-Svc` field of its responses (RFC 7838, RFC 9114 Section 3.1.1).
+`oneshot` and `open/2` take `direct` only.
+""".
+-type http3_mode() :: direct | alt_svc.
 
 -type proxy_opts() :: #{
     host := binary() | string() | inet:ip_address(),
