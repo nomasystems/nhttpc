@@ -154,41 +154,61 @@ The `[nhttpc, connection, credit]` event reports both inputs
 continuously. A pool whose `size + max_overflow` is below that product
 cannot reach the offered rate.
 
+## Transport Selection
+
+A pool tries the transports in the order of `versions` (RFC 9114
+Section 3.1). While it has no connection, ready, draining or pending, it
+selects: it opens one connection at a time, and checkouts queue. A
+failed connect moves to the next transport at once, without backoff. A
+failure on the last transport ends the round, which counts as one
+failure for the reconnection brake. The first transport that completes
+a handshake stays until the pool has no connection left. The selection
+then starts again from the first transport.
+
 ## HTTP/3 Discovery
 
-A pool whose `versions` puts `http3` first, with a TCP version after it,
-learns HTTP/3 from the `Alt-Svc` response field (RFC 7838, RFC 9114
-Section 3.1.1). Its first connection uses TCP.
+A pool with `http3 => alt_svc` learns HTTP/3 from the `Alt-Svc`
+response field (RFC 7838, RFC 9114 Section 3.1.1). Its `versions` puts
+`http3` first with a TCP version after it, and it selects TCP only.
 
 The manager holds the cache of the one origin of the pool. The cache
 has three states:
 
-- No alternative. The next connection uses TCP.
+- No alternative. New connections use TCP.
 - An `h3` alternative on the origin host, with a port and a deadline.
-  Before the deadline, the next connection is an `nhttpc_h3_conn` that
-  connects to that port. `:authority` keeps the origin, and each request
-  carries `Alt-Used`.
-- `quic_failed`. Every later connection uses TCP, for the life of the
-  pool.
+  Before the deadline, new connections are `nhttpc_h3_conn` connections
+  to that port. `:authority` keeps the origin, and each request carries
+  `Alt-Used`.
+- `quic_failed`. New connections use TCP.
 
 Each connection reads the field with `nhttpc_alt_svc`. It casts
 `alt_svc` to the manager before the caller sees the response, when the
 value changes and when half its freshness passed. The manager reads the
-deadline when a connection starts, so no timer runs. Only new
-connections use the alternative. An open connection stays open when the
-alternative ends.
+deadline when it decides, so no timer runs.
+
+A fresh alternative moves the pool to QUIC (RFC 7838 Section 2.4). The
+manager opens one QUIC connection, above `size + max_overflow` when the
+pool is full, so the pool keeps its capacity until QUIC works. When it
+is ready, the manager retires the least busy TCP connection with
+`retire/1`, which drains it as a rotation does. The top-up opens its
+replacement over QUIC, and the next TCP connection retires when no
+connection is pending. A busy HTTP/1.1 connection retires at its
+checkin. An alternative that expires or is cleared moves nothing: new
+connections use TCP, and the QUIC connections stay open.
 
 Two events set `quic_failed`:
 
-- A QUIC connection fails before it is ready. The manager records each
-  pending QUIC connection, so a failed TCP connect changes nothing.
+- A QUIC connection fails before it is ready. The TCP connections keep
+  serving.
 - A response with status 421 arrives on QUIC (RFC 7838 Section 6). That
   connection sets its stream cap to zero and drains, so no request
-  reaches it after the 421. The replacement uses TCP.
+  reaches it after the 421. The pool then moves its other QUIC
+  connections back to TCP, one at a time.
 
-A pool that lists a TCP version before `http3` tries QUIC first, without
-discovery. After its first failed QUIC connect, it opens `nhttpc_conn`
-connections for the rest of its life.
+A pool with no connection left forgets `quic_failed` and keeps a fresh
+alternative. A failed QUIC connect that itself empties the pool keeps
+`quic_failed`, so a pool behind a dead alternative does not pay the
+connect timeout again on each replacement.
 
 ## Architecture
 

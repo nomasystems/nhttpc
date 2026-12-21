@@ -303,29 +303,53 @@ connect.
 - `open/2`: a failed connect opens the connection over the other
   transport. When both connects fail, the caller gets the error of the
   last one.
-- A pool that lists a TCP version before `http3`: when one connection
-  fails before it is ready, every later connection of the pool uses
-  TCP, for the life of the pool.
+- A pool: while it has no connection, it opens one connection at a
+  time, and a failed connect tries the next transport at once. A round
+  where every transport failed counts as one failure for the reconnect
+  backoff. The transport of the first handshake stays until the pool has
+  no connection left, so a pool does not switch transports under load.
 
-A pool whose `versions` puts `http3` first, with a TCP version after it,
-discovers HTTP/3 (RFC 9114 Section 3.1.1). Its first connection uses
-TCP. The pool reads the `Alt-Svc` field of each response (RFC 7838). It
-opens its next connections over QUIC while the origin advertises an `h3`
-alternative on the origin host. An origin that does not serve HTTP/3
-then costs no QUIC connect timeout.
+`http3 => alt_svc` makes a pool discover HTTP/3 (RFC 9114 Section
+3.1.1). `versions` puts `http3` first, with a TCP version after it. The
+pool starts on TCP and reads the `Alt-Svc` field of each response
+(RFC 7838). While the origin advertises a fresh `h3` alternative on the
+origin host, the pool moves to it (RFC 7838 Section 2.4). It opens one
+QUIC connection, above `size + max_overflow` when the pool is full, and
+then retires its TCP connections one at a time. A retired connection
+serves its requests in flight before it closes. An origin that does not
+serve HTTP/3 costs no QUIC connect timeout.
 
 - The alternative can be on another port. `:authority` and the
   certificate check keep the origin host and port. Each request on such
   a connection carries `Alt-Used`.
-- Only new connections use the alternative. A full pool stays on TCP
-  until it grows or replaces a connection.
 - `ma` minus `Age` bounds the alternative. `clear`, or a value with no
-  `h3` alternative on the origin host, ends it. An open connection
-  stays open.
-- A failed QUIC connect, or a 421 response on QUIC, sends the pool to
-  TCP for its life.
-- `oneshot` and `open/2` keep no state between requests and do not
-  discover. With `http3` and a TCP version they try QUIC first.
+  `h3` alternative on the origin host, ends it. New connections then
+  use TCP, and the open QUIC connections stay.
+- A failed QUIC connect stops QUIC for the pool. A 421 response on QUIC
+  (RFC 7838 Section 6) also moves the QUIC connections back to TCP, one
+  at a time. A pool that has no connection left forgets the failure.
+
+These options give `{invalid_opts, Reason}`:
+
+- `interleaved_versions`: `http3` between two TCP versions, such as
+  `[http2, http3, http1_1]`. The TCP versions share one TLS handshake,
+  where the server picks one by ALPN (RFC 7301 Section 3.2).
+- `{bad_http3, Value}`: `http3` is not `direct` or `alt_svc`.
+- `http3_not_in_versions`: the `http3` option without `http3` in
+  `versions`.
+- `alt_svc_outside_pools`: `alt_svc` on `oneshot` or `open/2`, which keep
+  no `Alt-Svc` cache between requests (RFC 7838 Section 2.2).
+- `alt_svc_without_tcp_version`: `alt_svc` with `versions => [http3]`.
+  The client learns an alternative from responses over TCP (RFC 9114
+  Section 3.1.1).
+- `alt_svc_with_tcp_version_first`: `alt_svc` with a TCP version before
+  `http3`. A client that prefers TCP does not move to an alternative
+  (RFC 7838 Section 2.4).
+- `alt_svc_with_proxy`: `alt_svc` with `proxy`. A client that uses a
+  proxy does not connect to an alternative directly (RFC 7838 Section 2.4).
+- `alt_svc_with_verify_none`: `alt_svc` with `verify => verify_none`.
+  The client must have reasonable assurances that the alternative serves
+  the origin (RFC 7838 Section 2.1).
 
 ## WebSocket
 

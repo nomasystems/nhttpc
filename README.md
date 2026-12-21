@@ -52,10 +52,10 @@ Every async surface delivers `{nhttpc, Handle, Event}` to its owner.
 
 - **HTTP/1.1** ([RFC 9112](https://www.rfc-editor.org/rfc/rfc9112)) and **HTTP/2** ([RFC 9113](https://www.rfc-editor.org/rfc/rfc9113)) with protocol selection via TLS ALPN
 - **HTTP/3** over QUIC ([RFC 9114](https://www.rfc-editor.org/rfc/rfc9114)), with the TLS
-  defaults of HTTP/1.1 and HTTP/2. With `versions => [http3, http2]`, a
-  pool discovers HTTP/3 from the `Alt-Svc` field
-  ([RFC 7838](https://www.rfc-editor.org/rfc/rfc7838)), and a failed QUIC
-  connect falls back to TLS over TCP
+  defaults of HTTP/1.1 and HTTP/2. The order of `versions` is the order of
+  the connect attempts, and a failed connect tries the other transport.
+  With `http3 => alt_svc`, a pool discovers HTTP/3 from the `Alt-Svc` field
+  ([RFC 7838](https://www.rfc-editor.org/rfc/rfc7838)) and moves to it
 - **WebSocket** ([RFC 6455](https://www.rfc-editor.org/rfc/rfc6455)) on the same handle protocol as async requests
 - **Three dispatch modes**: one-shot, pooled, or on a caller-owned connection, selected by `via`
 - **Connection pools** that pack HTTP/2 and HTTP/3 streams onto warm connections and grow on stream slots and send credit
