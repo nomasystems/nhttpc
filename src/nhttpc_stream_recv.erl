@@ -260,33 +260,9 @@ recv_h1_chunk_data(Socket, Buffer, ChunkSize, StreamOpts, Timeout, Enc, Download
     case nhttp_sock:recv(Socket, 0, Timeout) of
         {ok, Data} ->
             NewBuffer = <<Buffer/binary, Data/binary>>,
-            case NewBuffer of
-                <<Chunk:ChunkSize/binary, "\r\n", Rest/binary>> ->
-                    DecompressedChunk = maybe_decompress_chunk(Chunk, Enc),
-                    NewDownloaded = Downloaded + byte_size(DecompressedChunk),
-                    case invoke_on_data(DecompressedChunk, Acc, NewDownloaded, Total, StreamOpts) of
-                        {continue, NewAcc} ->
-                            stream_h1_chunked(
-                                Socket, Rest, StreamOpts, Timeout, Enc, NewDownloaded, Total, NewAcc
-                            );
-                        {stop, Reason, FinalAcc} ->
-                            nhttp_error:stream_stopped(Reason, FinalAcc)
-                    end;
-                _ when byte_size(NewBuffer) >= ChunkSize + 2 ->
-                    nhttpc_error:from_h1(incomplete_chunk);
-                _ ->
-                    recv_h1_chunk_data(
-                        Socket,
-                        NewBuffer,
-                        ChunkSize,
-                        StreamOpts,
-                        Timeout,
-                        Enc,
-                        Downloaded,
-                        Total,
-                        Acc
-                    )
-            end;
+            stream_h1_chunk(
+                Socket, NewBuffer, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc
+            );
         {error, timeout} ->
             nhttp_error:body_timeout(Timeout);
         {error, Reason} ->
@@ -431,6 +407,39 @@ stream_h1_body(
             nhttp_error:stream_stopped(Reason, FinalAcc)
     end.
 
+-spec stream_h1_chunk(
+    nhttp_sock:t(),
+    binary(),
+    non_neg_integer(),
+    stream_opts(),
+    timeout(),
+    gzip | deflate | identity | {unknown, binary()},
+    non_neg_integer(),
+    non_neg_integer() | unknown,
+    term()
+) ->
+    {ok, term()} | {error, nhttpc_error:any_reason()}.
+stream_h1_chunk(Socket, Buffer, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc) ->
+    case Buffer of
+        <<Chunk:ChunkSize/binary, "\r\n", Rest/binary>> ->
+            DecompressedChunk = maybe_decompress_chunk(Chunk, Enc),
+            NewDownloaded = Downloaded + byte_size(DecompressedChunk),
+            case invoke_on_data(DecompressedChunk, Acc, NewDownloaded, Total, StreamOpts) of
+                {continue, NewAcc} ->
+                    stream_h1_chunked(
+                        Socket, Rest, StreamOpts, Timeout, Enc, NewDownloaded, Total, NewAcc
+                    );
+                {stop, Reason, FinalAcc} ->
+                    nhttp_error:stream_stopped(Reason, FinalAcc)
+            end;
+        _ when byte_size(Buffer) >= ChunkSize + 2 ->
+            nhttpc_error:from_h1(incomplete_chunk);
+        _ ->
+            recv_h1_chunk_data(
+                Socket, Buffer, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc
+            )
+    end.
+
 -spec stream_h1_chunked(
     nhttp_sock:t(),
     binary(),
@@ -447,32 +456,9 @@ stream_h1_chunked(Socket, Buffer, StreamOpts, Timeout, Enc, Downloaded, Total, A
         {ok, 0, _Rest} ->
             invoke_on_complete(Acc, StreamOpts);
         {ok, ChunkSize, Rest} ->
-            case Rest of
-                <<Chunk:ChunkSize/binary, "\r\n", NewBuffer/binary>> ->
-                    DecompressedChunk = maybe_decompress_chunk(Chunk, Enc),
-                    NewDownloaded = Downloaded + byte_size(DecompressedChunk),
-                    case invoke_on_data(DecompressedChunk, Acc, NewDownloaded, Total, StreamOpts) of
-                        {continue, NewAcc} ->
-                            stream_h1_chunked(
-                                Socket,
-                                NewBuffer,
-                                StreamOpts,
-                                Timeout,
-                                Enc,
-                                NewDownloaded,
-                                Total,
-                                NewAcc
-                            );
-                        {stop, Reason, FinalAcc} ->
-                            nhttp_error:stream_stopped(Reason, FinalAcc)
-                    end;
-                _ when byte_size(Rest) >= ChunkSize + 2 ->
-                    nhttpc_error:from_h1(incomplete_chunk);
-                _ ->
-                    recv_h1_chunk_data(
-                        Socket, Rest, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc
-                    )
-            end;
+            stream_h1_chunk(
+                Socket, Rest, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc
+            );
         need_more ->
             case nhttp_sock:recv(Socket, 0, Timeout) of
                 {ok, Data} ->
