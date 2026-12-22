@@ -53,12 +53,14 @@ rule.
 %%%-----------------------------------------------------------------------------
 -export([
     alpn/1,
+    http3_mode/1,
     max_streams_per_connection/1,
     pool_transport/1,
     request_transport/2,
     send_queue_bounds/1,
     stream_selection/1,
     timeout/2,
+    transports/1,
     timeout/3,
     tls/1,
     tls_connect_opts/1,
@@ -66,6 +68,10 @@ rule.
     versions/1,
     versions/2
 ]).
+
+-export_type([transport/0]).
+
+-type transport() :: tcp | quic.
 
 %%%-----------------------------------------------------------------------------
 %% MACROS
@@ -106,6 +112,8 @@ normalize(Opts) when is_map(Opts) ->
     try
         ok = validate_keys(Opts, request_keys()),
         ok = validate_cookie_jar(Opts),
+        ok = validate_versions_order(Opts),
+        ok = validate_http3(request, Opts),
         ok = validate_http3_tls(Opts),
         ok = throw_invalid(validate_tls_versions(Opts)),
         {ok, Opts}
@@ -128,6 +136,8 @@ normalize_pool(Opts) when is_map(Opts) ->
         ok = validate_stream_selection(Opts),
         ok = validate_max_streams_per_connection(Opts),
         ok = validate_send_queue_bounds(Opts),
+        ok = validate_versions_order(Opts),
+        ok = validate_http3(pool, Opts),
         ok = validate_http3_tls(Opts),
         ok = throw_invalid(validate_tls_versions(Opts)),
         {ok, Opts}
@@ -180,9 +190,9 @@ pool_transport(Opts) ->
     end.
 
 -doc """
-Wire transport for a request, derived from URL scheme + `tls` presence
-+ `versions`:
-  * `https` URL with `http3` in `versions` — `quic`.
+Wire transport for the first attempt of a request, derived from URL
+scheme + `tls` presence + `versions`:
+  * `https` URL with `http3` first in `versions` — `quic`.
   * `https` URL — `ssl`.
   * `http`  URL — `tcp`.
 A `tls` map is meaningful only on `https` URLs; on `http` it is
@@ -190,9 +200,9 @@ ignored.
 """.
 -spec request_transport(nhttpc_url:http_url_info(), map()) -> tcp | ssl | quic.
 request_transport(#{scheme := https}, Opts) ->
-    case lists:member(http3, versions(Opts, [])) of
-        true -> quic;
-        false -> ssl
+    case transports(Opts) of
+        [quic | _] -> quic;
+        [tcp | _] -> ssl
     end;
 request_transport(#{scheme := http}, _Opts) ->
     tcp.
@@ -277,6 +287,15 @@ validate_tls_versions(_Opts) ->
     ok.
 
 -doc """
+How a pool with these options finds HTTP/3: `direct`, the default,
+connects over QUIC in the order of `versions`. `alt_svc` connects over
+TCP and moves to the HTTP/3 alternative that the origin advertises.
+""".
+-spec http3_mode(map()) -> nhttpc:http3_mode().
+http3_mode(Opts) ->
+    maps:get(http3, Opts, direct).
+
+-doc """
 Versions list with default `[http2, http1_1]`. Use `versions/2` to
 override the default (e.g. pool init that prefers a different order).
 """.
@@ -287,6 +306,27 @@ versions(Opts) ->
 -spec versions(map(), [nhttp_lib:version()]) -> [nhttp_lib:version()].
 versions(Opts, Default) ->
     maps:get(versions, Opts, Default).
+
+-doc """
+The transports of `versions`, in the order of the attempts: `quic` for
+`http3` and `tcp` for the TCP versions, which share one TLS handshake
+where ALPN chooses (RFC 7301). A transport appears one time in options
+that passed `normalize/1` or `normalize_pool/1`.
+""".
+-spec transports(map()) -> [transport()].
+transports(Opts) ->
+    transport_runs([version_transport(Version) || Version <- versions(Opts)]).
+
+-spec version_transport(nhttp_lib:version()) -> transport().
+version_transport(http3) -> quic;
+version_transport(http2) -> tcp;
+version_transport(http1_1) -> tcp;
+version_transport(http1_0) -> tcp.
+
+-spec transport_runs([transport()]) -> [transport()].
+transport_runs([Transport, Transport | Rest]) -> transport_runs([Transport | Rest]);
+transport_runs([Transport | Rest]) -> [Transport | transport_runs(Rest)];
+transport_runs([]) -> [].
 
 -doc """
 The ALPN tokens of the TCP versions in `Versions`, in their order:
@@ -340,6 +380,79 @@ rename_tls_versions(#{versions := Versions} = Opts) ->
     (maps:remove(versions, Opts))#{tls_versions => Versions};
 rename_tls_versions(Opts) ->
     Opts.
+
+-doc """
+Refuse `versions` that put `http3` between two TCP versions with
+`interleaved_versions`. The TCP versions share one TLS handshake, where
+the server picks one of them by ALPN (RFC 7301 Section 3.2), so no TCP
+version can be tried after QUIC on its own.
+""".
+-spec validate_versions_order(map()) -> ok.
+validate_versions_order(Opts) ->
+    case transports(Opts) of
+        [_, _, _ | _] -> throw({invalid_opts, interleaved_versions});
+        _Transports -> ok
+    end.
+
+-doc """
+Validate the `http3` option: `direct` or `alt_svc`, with `http3` in
+`versions`. `alt_svc` is a pool option, and each refusal names the rule
+it keeps:
+
+- `alt_svc_outside_pools`: `oneshot` and `open/2` keep no Alt-Svc cache
+  between requests (RFC 7838 Section 2.2).
+- `alt_svc_without_tcp_version`: the client learns an alternative from
+  the responses of the origin over TCP (RFC 9114 Section 3.1.1).
+- `alt_svc_with_tcp_version_first`: a client that prefers TCP has no
+  reason to move to an alternative (RFC 7838 Section 2.4).
+- `alt_svc_with_proxy`: a client that uses a proxy does not connect to
+  an alternative directly (RFC 7838 Section 2.4).
+- `alt_svc_with_verify_none`: the client must have reasonable
+  assurances that the alternative is valid for the origin, which a
+  certificate check gives (RFC 7838 Section 2.1).
+""".
+-spec validate_http3(request | pool, map()) -> ok.
+validate_http3(Kind, #{http3 := Mode} = Opts) ->
+    ok = check_http3_mode(Mode),
+    ok = check_http3_listed(Opts),
+    check_alt_svc(Kind, Mode, Opts);
+validate_http3(_Kind, _Opts) ->
+    ok.
+
+-spec check_http3_mode(term()) -> ok.
+check_http3_mode(direct) -> ok;
+check_http3_mode(alt_svc) -> ok;
+check_http3_mode(Other) -> throw({invalid_opts, {bad_http3, Other}}).
+
+-spec check_http3_listed(map()) -> ok.
+check_http3_listed(Opts) ->
+    case lists:member(http3, versions(Opts)) of
+        true -> ok;
+        false -> throw({invalid_opts, http3_not_in_versions})
+    end.
+
+-spec check_alt_svc(request | pool, nhttpc:http3_mode(), map()) -> ok.
+check_alt_svc(_Kind, direct, _Opts) ->
+    ok;
+check_alt_svc(request, alt_svc, _Opts) ->
+    throw({invalid_opts, alt_svc_outside_pools});
+check_alt_svc(pool, alt_svc, Opts) ->
+    ok = check_alt_svc_transports(transports(Opts)),
+    ok = check_alt_svc_proxy(Opts),
+    check_alt_svc_verify(tls(Opts)).
+
+-spec check_alt_svc_transports([transport()]) -> ok.
+check_alt_svc_transports([quic, tcp]) -> ok;
+check_alt_svc_transports([quic]) -> throw({invalid_opts, alt_svc_without_tcp_version});
+check_alt_svc_transports([tcp, quic]) -> throw({invalid_opts, alt_svc_with_tcp_version_first}).
+
+-spec check_alt_svc_proxy(map()) -> ok.
+check_alt_svc_proxy(#{proxy := _Proxy}) -> throw({invalid_opts, alt_svc_with_proxy});
+check_alt_svc_proxy(#{}) -> ok.
+
+-spec check_alt_svc_verify(map() | undefined) -> ok.
+check_alt_svc_verify(#{verify := verify_none}) -> throw({invalid_opts, alt_svc_with_verify_none});
+check_alt_svc_verify(_Tls) -> ok.
 
 -doc """
 Refuse the `tls` keys that a QUIC connect cannot honor when `versions`
@@ -422,6 +535,7 @@ pool_keys() ->
     [
         connection_sweep_interval,
         host,
+        http3,
         idle_timeout,
         max_connection_age,
         max_overflow,
@@ -454,6 +568,7 @@ request_keys() ->
         fold_init,
         follow_redirects,
         headers,
+        http3,
         max_header_size,
         max_headers_count,
         max_redirects,

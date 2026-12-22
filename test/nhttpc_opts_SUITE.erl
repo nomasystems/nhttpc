@@ -32,7 +32,15 @@
     tls_connect_opts_extra_overrides_named_keys/1,
     timeout_accessor_uses_default/1,
     timeout_accessor_reads_canonical/1,
-    versions_accessor_default/1
+    versions_accessor_default/1,
+    versions_with_quic_between_tcp_versions_are_refused/1,
+    http3_option_takes_direct_or_alt_svc/1,
+    http3_option_needs_http3_in_versions/1,
+    alt_svc_is_refused_outside_pools/1,
+    alt_svc_needs_http3_first_and_a_tcp_version/1,
+    alt_svc_is_refused_with_a_proxy/1,
+    alt_svc_is_refused_without_certificate_checks/1,
+    transports_follow_versions_order/1
 ]).
 
 suite() ->
@@ -43,7 +51,8 @@ all() ->
         {group, transport_derivation},
         {group, validation},
         {group, tls_connect_opts},
-        {group, accessors}
+        {group, accessors},
+        {group, http3_option}
     ].
 
 groups() ->
@@ -72,6 +81,16 @@ groups() ->
             timeout_accessor_uses_default,
             timeout_accessor_reads_canonical,
             versions_accessor_default
+        ]},
+        {http3_option, [parallel], [
+            versions_with_quic_between_tcp_versions_are_refused,
+            http3_option_takes_direct_or_alt_svc,
+            http3_option_needs_http3_in_versions,
+            alt_svc_is_refused_outside_pools,
+            alt_svc_needs_http3_first_and_a_tcp_version,
+            alt_svc_is_refused_with_a_proxy,
+            alt_svc_is_refused_without_certificate_checks,
+            transports_follow_versions_order
         ]}
     ].
 
@@ -255,3 +274,126 @@ timeout_accessor_reads_canonical(_Config) ->
 versions_accessor_default(_Config) ->
     ?assertEqual([http2, http1_1], nhttpc_opts:versions(#{})),
     ?assertEqual([http3], nhttpc_opts:versions(#{versions => [http3]})).
+
+%%%-----------------------------------------------------------------------------
+%%% HTTP3 OPTION TESTS
+%%%-----------------------------------------------------------------------------
+
+versions_with_quic_between_tcp_versions_are_refused(_Config) ->
+    Pool = #{host => <<"x">>, port => 443},
+    lists:foreach(
+        fun(Versions) ->
+            Opts = #{versions => Versions},
+            case is_interleaved(Versions) of
+                true ->
+                    Expected = {error, {invalid_opts, interleaved_versions}},
+                    ?assertEqual(Expected, nhttpc_opts:normalize(Opts)),
+                    ?assertEqual(Expected, nhttpc_opts:normalize_pool(maps:merge(Pool, Opts)));
+                false ->
+                    ?assertMatch({ok, _}, nhttpc_opts:normalize(Opts)),
+                    ?assertMatch({ok, _}, nhttpc_opts:normalize_pool(maps:merge(Pool, Opts)))
+            end
+        end,
+        ordered_subsets([http3, http2, http1_1])
+    ).
+
+http3_option_takes_direct_or_alt_svc(_Config) ->
+    Pool = discovery_pool_opts(),
+    ?assertMatch({ok, _}, nhttpc_opts:normalize_pool(Pool#{http3 => direct})),
+    ?assertMatch({ok, _}, nhttpc_opts:normalize_pool(Pool#{http3 => alt_svc})),
+    ?assertMatch({ok, _}, nhttpc_opts:normalize(#{versions => [http3], http3 => direct})),
+    lists:foreach(
+        fun(Bad) ->
+            Expected = {error, {invalid_opts, {bad_http3, Bad}}},
+            ?assertEqual(Expected, nhttpc_opts:normalize_pool(Pool#{http3 => Bad})),
+            ?assertEqual(Expected, nhttpc_opts:normalize(#{versions => [http3], http3 => Bad}))
+        end,
+        [true, prior_knowledge, <<"alt_svc">>]
+    ).
+
+http3_option_needs_http3_in_versions(_Config) ->
+    Expected = {error, {invalid_opts, http3_not_in_versions}},
+    Pool = #{host => <<"x">>, port => 443},
+    lists:foreach(
+        fun(Opts) ->
+            ?assertEqual(Expected, nhttpc_opts:normalize(Opts)),
+            ?assertEqual(Expected, nhttpc_opts:normalize_pool(maps:merge(Pool, Opts)))
+        end,
+        [#{http3 => direct}, #{versions => [http2, http1_1], http3 => direct}]
+    ),
+    ?assertEqual(Expected, nhttpc_opts:normalize_pool(Pool#{http3 => alt_svc})).
+
+alt_svc_is_refused_outside_pools(_Config) ->
+    ?assertEqual(
+        {error, {invalid_opts, alt_svc_outside_pools}},
+        nhttpc_opts:normalize(#{versions => [http3, http2], http3 => alt_svc})
+    ).
+
+alt_svc_needs_http3_first_and_a_tcp_version(_Config) ->
+    Pool = discovery_pool_opts(),
+    ?assertEqual(
+        {error, {invalid_opts, alt_svc_without_tcp_version}},
+        nhttpc_opts:normalize_pool(Pool#{versions => [http3], http3 => alt_svc})
+    ),
+    lists:foreach(
+        fun(Versions) ->
+            ?assertEqual(
+                {error, {invalid_opts, alt_svc_with_tcp_version_first}},
+                nhttpc_opts:normalize_pool(Pool#{versions => Versions, http3 => alt_svc})
+            )
+        end,
+        [[http2, http3], [http1_1, http3], [http2, http1_1, http3]]
+    ),
+    ?assertMatch(
+        {ok, _},
+        nhttpc_opts:normalize_pool(Pool#{versions => [http3, http2, http1_1], http3 => alt_svc})
+    ).
+
+alt_svc_is_refused_with_a_proxy(_Config) ->
+    Pool = discovery_pool_opts(),
+    Proxy = #{host => <<"proxy">>, port => 3128},
+    ?assertEqual(
+        {error, {invalid_opts, alt_svc_with_proxy}},
+        nhttpc_opts:normalize_pool(Pool#{http3 => alt_svc, proxy => Proxy})
+    ),
+    ?assertMatch({ok, _}, nhttpc_opts:normalize_pool(Pool#{http3 => direct, proxy => Proxy})).
+
+alt_svc_is_refused_without_certificate_checks(_Config) ->
+    Pool = discovery_pool_opts(),
+    ?assertEqual(
+        {error, {invalid_opts, alt_svc_with_verify_none}},
+        nhttpc_opts:normalize_pool(Pool#{http3 => alt_svc, tls => #{verify => verify_none}})
+    ),
+    ?assertMatch(
+        {ok, _},
+        nhttpc_opts:normalize_pool(Pool#{http3 => alt_svc, tls => #{verify => verify_peer}})
+    ),
+    ?assertMatch(
+        {ok, _},
+        nhttpc_opts:normalize_pool(Pool#{http3 => direct, tls => #{verify => verify_none}})
+    ).
+
+transports_follow_versions_order(_Config) ->
+    ?assertEqual([tcp], nhttpc_opts:transports(#{})),
+    ?assertEqual([quic], nhttpc_opts:transports(#{versions => [http3]})),
+    ?assertEqual([tcp], nhttpc_opts:transports(#{versions => [http1_1, http2]})),
+    ?assertEqual([quic, tcp], nhttpc_opts:transports(#{versions => [http3, http2, http1_1]})),
+    ?assertEqual([tcp, quic], nhttpc_opts:transports(#{versions => [http2, http1_1, http3]})).
+
+discovery_pool_opts() ->
+    #{host => <<"x">>, port => 443, versions => [http3, http2]}.
+
+ordered_subsets(Items) ->
+    [Perm || Subset <- subsets(Items), Subset =/= [], Perm <- permutations(Subset)].
+
+subsets([]) -> [[]];
+subsets([Item | Rest]) -> [S || Sub <- subsets(Rest), S <- [[Item | Sub], Sub]].
+
+permutations([]) -> [[]];
+permutations(Items) -> [[Item | Perm] || Item <- Items, Perm <- permutations(Items -- [Item])].
+
+is_interleaved(Versions) ->
+    case lists:splitwith(fun(Version) -> Version =/= http3 end, Versions) of
+        {[_ | _], [http3, _ | _]} -> true;
+        _ -> false
+    end.

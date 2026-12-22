@@ -115,6 +115,7 @@ socket with input unread, and the TCP reset that follows can drop them.
     info/2,
     open_stream/4,
     ping/2,
+    retire/1,
     retire_alias/1,
     send_async/3,
     send_async/4,
@@ -195,7 +196,8 @@ socket with input unread, and the TCP reset that follows can drop them.
     stream_slots => nhttpc_stream_slots:slots(),
     max_streams_per_connection => pos_integer(),
     max_send_buffer => pos_integer() | infinity,
-    max_queued_streams => pos_integer() | infinity
+    max_queued_streams => pos_integer() | infinity,
+    alt_svc => boolean()
 }.
 
 %%%-----------------------------------------------------------------------------
@@ -312,7 +314,8 @@ socket with input unread, and the TCP reset that follows can drop them.
     drain_grace_ref = undefined :: reference() | undefined,
     stream_guard = undefined :: {pid(), reference()} | undefined,
     held_uploads = [] :: [reference()],
-    exit_barrier = none :: exit_barrier()
+    exit_barrier = none :: exit_barrier(),
+    alt_svc = off :: off | nhttpc_alt_svc:tracker()
 }).
 
 %%%-----------------------------------------------------------------------------
@@ -433,6 +436,17 @@ send_async(ConnPid, Request, CallerPid, Opts) ->
 -spec start_link(conn_opts()) -> {ok, pid()} | {error, nhttpc_error:any_reason()}.
 start_link(Opts) ->
     proc_lib:start_link(?MODULE, init, [{self(), Opts}]).
+
+-doc """
+Retire the connection: it takes no new request, serves the requests in
+flight and exits `normal`. HTTP/2 drains as a rotation does. An idle
+HTTP/1.1 connection closes at once. The pool sends it to move its
+connections to another transport.
+""".
+-spec retire(pid()) -> ok.
+retire(ConnPid) ->
+    ConnPid ! '$nhttpc_retire',
+    ok.
 
 -spec stop(pid()) -> ok.
 stop(ConnPid) ->
@@ -605,7 +619,8 @@ init({Parent, Opts}) ->
         stream_slots = StreamSlots,
         connector_pid = ConnPid,
         connector_mref = ConnMRef,
-        max_streams_per_connection = nhttpc_opts:max_streams_per_connection(Opts)
+        max_streams_per_connection = nhttpc_opts:max_streams_per_connection(Opts),
+        alt_svc = alt_svc_tracker(NormalizedHost, Opts)
     },
 
     proc_lib:init_ack(Parent, {ok, Self}),
@@ -823,6 +838,8 @@ ready_loop(#conn_data{parent = Parent} = Data) ->
             ready_loop(handle_consume(Ref, Octets, Data));
         {'$nhttpc_upload', Ref, Piece} ->
             maybe_h2_state_transition_ready(handle_upload(Ref, Piece, Data));
+        '$nhttpc_retire' ->
+            retire_ready(Data);
         {'$call', From, wait_ready} ->
             reply(From, ok),
             ready_loop(Data);
@@ -903,6 +920,8 @@ draining_loop(#conn_data{parent = Parent} = Data) ->
             end;
         {timeout, TimerRef, exit_barrier} ->
             exit_when_drained(exit_barrier_timed_out(TimerRef, Data));
+        '$nhttpc_retire' ->
+            draining_loop(Data);
         drain_grace ->
             exit(normal);
         {stop, _From} ->
@@ -1377,7 +1396,7 @@ advance_h1(Mode, Combined, Ref, #request_st{response = undefined} = ReqSt, Data)
                 body => <<>>
             },
             ReqSt1 = ReqSt#request_st{response = Resp, body_stream = Stream},
-            drive_h1_body(Mode, Rest, Ref, ReqSt1, Data);
+            drive_h1_body(Mode, Rest, Ref, ReqSt1, observe_alt_svc(Status, Headers, Data));
         {more, _} ->
             h1_loop(Mode, Data#conn_data{recv_buffer = Combined});
         {error, Reason} ->
@@ -1677,10 +1696,11 @@ none of, as does `request`.
 -spec process_h2_event(nhttp_h2:event(), #conn_data{}) -> #conn_data{}.
 process_h2_event({request, _StreamId, _Request, _EndStream}, Data) ->
     Data;
-process_h2_event({response, StreamId, Response, EndStream}, Data) ->
+process_h2_event({response, StreamId, Response, EndStream}, Data0) ->
+    #{status := Status, headers := Headers} = Response,
+    Data = observe_alt_svc(Status, Headers, Data0),
     case find_request_by_stream(StreamId, Data) of
         {ok, Ref, #request_st{stream = #stream_st{}} = ReqSt} ->
-            #{status := Status, headers := Headers} = Response,
             ok = stream_event(ReqSt, {headers, Status, Headers}),
             end_stream_on_fin(EndStream, Ref, StreamId, ReqSt, mark_served(Data));
         {ok, Ref, ReqSt} ->
@@ -2360,6 +2380,27 @@ mark_served(#conn_data{served = true} = Data) ->
 mark_served(#conn_data{served = false} = Data) ->
     ok = notify_pool_served(Data),
     Data#conn_data{served = true}.
+
+-spec alt_svc_tracker(binary(), conn_opts()) -> off | nhttpc_alt_svc:tracker().
+alt_svc_tracker(Host, #{alt_svc := true}) -> nhttpc_alt_svc:tracker(Host, tcp);
+alt_svc_tracker(_Host, #{}) -> off.
+
+-doc """
+Read the `Alt-Svc` field of a response for a pool that discovers HTTP/3,
+and tell the pool what changed before the caller sees the response. A
+connection of any other pool pays one match.
+""".
+-spec observe_alt_svc(nhttp_lib:status(), nhttp_lib:headers(), #conn_data{}) -> #conn_data{}.
+observe_alt_svc(_Status, _Headers, #conn_data{alt_svc = off} = Data) ->
+    Data;
+observe_alt_svc(Status, Headers, #conn_data{alt_svc = Tracker, pool_mgr = PoolMgr} = Data) ->
+    case nhttpc_alt_svc:observe(Status, Headers, erlang:monotonic_time(millisecond), Tracker) of
+        {quiet, Tracker1} ->
+            Data#conn_data{alt_svc = Tracker1};
+        {report, Event, Tracker1} ->
+            ok = nhttpc_pool:alt_svc(PoolMgr, Event),
+            Data#conn_data{alt_svc = Tracker1}
+    end.
 
 -spec total_blocked_ms(#conn_data{}, integer()) -> non_neg_integer().
 total_blocked_ms(#conn_data{send_blocked_ms = Total, send_blocked_since = undefined}, _Now) ->
@@ -3527,6 +3568,23 @@ open_stream_error(max_streams_reached) ->
     stream_refused_reason();
 open_stream_error(connection_closing) ->
     stream_refused_reason().
+
+-doc """
+Leave the ready loop for a retire. HTTP/2 stops admitting streams and
+tells the pool, as a rotation does, and exits once drained. HTTP/1.1
+closes at once when idle, because the pool retires a busy HTTP/1.1
+connection only at its checkin, and drains its request otherwise.
+""".
+-spec retire_ready(#conn_data{}) -> no_return().
+retire_ready(#conn_data{protocol = http2} = Data) ->
+    ok = stop_admitting_streams(Data),
+    notify_pool_draining(Data),
+    maybe_h2_state_transition_ready(Data#conn_data{rotating = true});
+retire_ready(#conn_data{protocol = http1_1, current_request = undefined} = Data) ->
+    nhttp_sock:close(Data#conn_data.socket),
+    exit(normal);
+retire_ready(#conn_data{protocol = http1_1} = Data) ->
+    draining_loop(Data).
 
 -spec start_rotation(#conn_data{}) -> #conn_data{}.
 start_rotation(#conn_data{streams_opened = Opened} = Data) ->

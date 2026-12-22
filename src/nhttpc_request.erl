@@ -810,6 +810,8 @@ do_poolless_request(Req, UrlInfo, EffectiveOpts, Sink) ->
     case poolless_exchange(Req, UrlInfo, EffectiveOpts, Sink) of
         {error, {quic_connect, Reason}} ->
             tcp_after_quic(Req, UrlInfo, EffectiveOpts, Sink, Start, Reason);
+        {error, {tcp_connect, Reason}} ->
+            quic_after_tcp(Req, UrlInfo, EffectiveOpts, Sink, Start, Reason);
         Result ->
             Result1 = maybe_store_cookies(Result, UrlInfo, EffectiveOpts),
             decompress_unless_sink(Result1, Sink, EffectiveOpts)
@@ -841,6 +843,36 @@ tcp_after_quic(Req, UrlInfo, Opts, Sink, Start, Reason) ->
         false ->
             {error, {connect_error, Reason}}
     end.
+
+-doc """
+Run the exchange over QUIC when the TCP connect of an `https` request
+fails and `versions` hold `http3` after a TCP version. The QUIC exchange
+gets the request time that the TCP connect left. A failure after the TCP
+connect does not come here, because the request can have reached the
+server. Without the fallback the caller gets the error of the TCP
+connect.
+""".
+-spec quic_after_tcp(
+    nhttp_lib:request(),
+    nhttpc_url:http_url_info(),
+    nhttpc:opts(),
+    body_sink(),
+    integer(),
+    nhttpc_error:any_reason()
+) ->
+    {ok, nhttp_lib:response()} | {error, nhttpc_error:any_reason()}.
+quic_after_tcp(Req, #{scheme := https} = UrlInfo, Opts, Sink, Start, Reason) ->
+    Left = time_left(nhttpc_opts:timeout(request, Opts), Start),
+    case lists:member(http3, nhttpc_opts:versions(Opts)) andalso Left =/= 0 of
+        true ->
+            Timeouts = maps:get(timeouts, Opts, #{}),
+            QuicOpts = Opts#{versions => [http3], timeouts => Timeouts#{request => Left}},
+            do_poolless_request(Req, UrlInfo, QuicOpts, Sink);
+        false ->
+            {error, Reason}
+    end;
+quic_after_tcp(_Req, #{scheme := http}, _Opts, _Sink, _Start, Reason) ->
+    {error, Reason}.
 
 -spec time_left(timeout(), integer()) -> timeout().
 time_left(infinity, _Start) ->
@@ -1036,6 +1068,11 @@ stream_deadline(Timeout) -> erlang:monotonic_time(millisecond) + Timeout.
 time_left(infinity) -> infinity;
 time_left(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
 
+-doc """
+Run one exchange over a new TCP connection. A failed connect gives
+`{tcp_connect, Reason}`, so the caller can try QUIC before any octet of
+the request reached the server.
+""".
 -spec do_poolless_tcp_exchange(
     nhttp_lib:request(),
     binary(),
@@ -1067,8 +1104,8 @@ do_poolless_tcp_exchange(
                 end,
             nhttp_sock:close(Socket),
             Result;
-        {error, _} = Error ->
-            Error
+        {error, Reason} ->
+            {error, {tcp_connect, Reason}}
     end.
 
 -doc """

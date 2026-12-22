@@ -409,9 +409,36 @@ maybe_emit_resume(State) ->
 stream_h1_h2(WorkerPid, Owner, Handle, Req, UrlInfo, Opts) ->
     StreamOpts = build_stream_opts(WorkerPid, Owner, Handle, Opts),
     case nhttpc_stream_recv:do_stream_request(Req, UrlInfo, StreamOpts) of
-        {ok, _} -> ok;
-        {error, _} = Error -> Error
+        {ok, _} ->
+            ok;
+        {error, {tcp_connect, Reason}} ->
+            quic_after_tcp(WorkerPid, Owner, Handle, Req, UrlInfo, Opts, Reason);
+        {error, _} = Error ->
+            Error
     end.
+
+-doc """
+Stream over QUIC when the TCP connect of an `https` request fails and
+`versions` hold `http3` after a TCP version (RFC 9114 Section 3.1).
+Without the fallback the caller gets the error of the TCP connect.
+""".
+-spec quic_after_tcp(
+    pid(),
+    pid(),
+    nhttpc:handle(),
+    nhttp_lib:request(),
+    nhttpc_url:http_url_info(),
+    nhttpc:opts(),
+    nhttpc_error:any_reason()
+) ->
+    ok | {error, nhttpc_error:any_reason()}.
+quic_after_tcp(WorkerPid, Owner, Handle, Req, #{scheme := https} = UrlInfo, Opts, Reason) ->
+    case lists:member(http3, nhttpc_opts:versions(Opts)) of
+        true -> stream_h3(WorkerPid, Owner, Handle, Req, UrlInfo, Opts#{versions => [http3]});
+        false -> {error, Reason}
+    end;
+quic_after_tcp(_WorkerPid, _Owner, _Handle, _Req, #{scheme := http}, _Opts, Reason) ->
+    {error, Reason}.
 
 -spec stream_h3(
     pid(), pid(), nhttpc:handle(), nhttp_lib:request(), nhttpc_url:http_url_info(), nhttpc:opts()

@@ -108,6 +108,11 @@ do_stream_on_connection(Socket, http2, Req, StreamOpts, Timeout) ->
     BodyTimeout = maps:get(body_timeout, StreamOpts, Timeout),
     do_h2_stream_request(Socket, Req, StreamOpts, Timeout, BodyTimeout).
 
+-doc """
+Stream one response over a new TCP connection. A failed connect gives
+`{tcp_connect, Reason}`, so the caller can try QUIC before any octet of
+the request reached the server.
+""".
 -spec do_stream_request(nhttp_lib:request(), nhttpc_url:http_url_info(), stream_opts()) ->
     {ok, term()} | {error, nhttpc_error:any_reason()}.
 do_stream_request(Req, UrlInfo, StreamOpts) ->
@@ -134,8 +139,8 @@ do_stream_request(Req, UrlInfo, StreamOpts) ->
                 end,
             nhttp_sock:close(Socket),
             Result;
-        {error, _} = Error ->
-            Error
+        {error, Reason} ->
+            {error, {tcp_connect, Reason}}
     end.
 
 %%%-----------------------------------------------------------------------------
