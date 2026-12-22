@@ -422,7 +422,6 @@ stream_h1_body(
 stream_h1_chunk(Socket, Buffer, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc) when
     byte_size(Buffer) < ChunkSize + 2
 ->
-    %% Match only a complete chunk: a match makes the next append copy the whole buffer.
     recv_h1_chunk_data(
         Socket, Buffer, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc
     );
