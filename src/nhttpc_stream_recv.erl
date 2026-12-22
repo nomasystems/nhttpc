@@ -163,7 +163,8 @@ do_h1_stream_request(Socket, Req, StreamOpts, Timeout, BodyTimeout) ->
             nhttpc_error:invalid_request(element(1, EncodeError))
     end.
 
--spec parse_chunk_size(binary()) -> {ok, non_neg_integer(), binary()} | need_more.
+-spec parse_chunk_size(binary()) ->
+    {ok, non_neg_integer(), binary()} | need_more | {error, nhttpc:error()}.
 parse_chunk_size(Buffer) ->
     case binary:split(Buffer, <<"\r\n">>) of
         [_] ->
@@ -171,17 +172,29 @@ parse_chunk_size(Buffer) ->
         [SizeLine, Rest] ->
             SizePart =
                 case binary:split(SizeLine, <<";">>) of
-                    [S, _Extensions] -> S;
+                    [S, _Extensions] -> string:trim(S, trailing, " \t");
                     [S] -> S
                 end,
-            try
-                Size = binary_to_integer(SizePart, 16),
-                {ok, Size, Rest}
-            catch
-                error:badarg ->
-                    need_more
+            case is_hex(SizePart) of
+                true -> {ok, binary_to_integer(SizePart, 16), Rest};
+                false -> nhttpc_error:from_h1(invalid_chunk_size)
             end
     end.
+
+-doc "True for one or more hexadecimal digits, the `chunk-size` of RFC 9112 Section 7.1.".
+-spec is_hex(binary()) -> boolean().
+is_hex(<<>>) ->
+    false;
+is_hex(Bin) ->
+    all_hex(Bin).
+
+-spec all_hex(binary()) -> boolean().
+all_hex(<<>>) ->
+    true;
+all_hex(<<C, Rest/binary>>) when C >= $0, C =< $9; C >= $a, C =< $f; C >= $A, C =< $F ->
+    all_hex(Rest);
+all_hex(_) ->
+    false.
 
 -spec parse_h1_stream_headers(
     nhttp_sock:t(),
@@ -196,32 +209,30 @@ parse_h1_stream_headers(Socket, Buffer, StreamOpts, Timeout, BodyTimeout) ->
         {ok, Status, Headers, Rest} ->
             case invoke_on_headers(Status, Headers, StreamOpts) of
                 continue ->
-                    ContentLength = get_content_length(Headers),
-                    IsChunked = is_chunked_transfer(Headers),
-                    ContentEncoding = nhttpc_request:get_content_encoding(Headers),
-                    Total =
-                        case ContentLength of
-                            undefined -> unknown;
-                            N -> N
-                        end,
-                    MaxResponseSize = get_max_response_size(StreamOpts),
-                    case check_size_limit(Total, MaxResponseSize) of
-                        ok ->
-                            InitialAcc = maps:get(initial_acc, StreamOpts, undefined),
-                            stream_h1_body(
-                                Socket,
-                                Rest,
-                                StreamOpts,
-                                BodyTimeout,
-                                ContentLength,
-                                IsChunked,
-                                ContentEncoding,
-                                0,
-                                Total,
-                                InitialAcc
-                            );
-                        {error, _} = Error ->
-                            Error
+                    maybe
+                        {ok, ContentLength} ?= get_content_length(Headers),
+                        IsChunked = is_chunked_transfer(Headers),
+                        ContentEncoding = nhttpc_request:get_content_encoding(Headers),
+                        Total =
+                            case ContentLength of
+                                undefined -> unknown;
+                                N -> N
+                            end,
+                        MaxResponseSize = get_max_response_size(StreamOpts),
+                        ok ?= check_size_limit(Total, MaxResponseSize),
+                        InitialAcc = maps:get(initial_acc, StreamOpts, undefined),
+                        stream_h1_body(
+                            Socket,
+                            Rest,
+                            StreamOpts,
+                            BodyTimeout,
+                            ContentLength,
+                            IsChunked,
+                            ContentEncoding,
+                            0,
+                            Total,
+                            InitialAcc
+                        )
                     end;
                 {stop, Reason} ->
                     nhttp_error:stream_stopped(Reason)
@@ -466,7 +477,9 @@ stream_h1_chunked(Socket, Buffer, StreamOpts, Timeout, Enc, Downloaded, Total, A
                     nhttp_error:body_timeout(Timeout);
                 {error, Reason} ->
                     nhttp_error:recv_error(Reason)
-            end
+            end;
+        {error, _} = Error ->
+            Error
     end.
 
 %%%-----------------------------------------------------------------------------
@@ -543,7 +556,7 @@ process_h2_stream_events(
             end;
         {response, StreamId, #{status := Status, headers := Headers}, nofin} ->
             Total =
-                case get_content_length(Headers) of
+                case nhttp_msg:extract_content_length(Headers) of
                     undefined -> unknown;
                     N -> N
                 end,
@@ -632,16 +645,16 @@ send_window_updates(Socket, Frames) ->
 %%%-----------------------------------------------------------------------------
 %% INTERNAL: STREAMING HELPERS
 %%%-----------------------------------------------------------------------------
--spec get_content_length(nhttp_lib:headers()) -> non_neg_integer() | undefined.
+-spec get_content_length(nhttp_lib:headers()) ->
+    {ok, non_neg_integer() | undefined} | {error, nhttpc:error()}.
 get_content_length(Headers) ->
     case nhttpc_request:get_header_value(<<"content-length">>, Headers) of
         undefined ->
-            undefined;
+            {ok, undefined};
         Value ->
-            try
-                binary_to_integer(Value)
-            catch
-                error:badarg -> undefined
+            case nhttp_msg:parse_content_length(Value) of
+                undefined -> nhttpc_error:from_h1(invalid_content_length);
+                Length -> {ok, Length}
             end
     end.
 

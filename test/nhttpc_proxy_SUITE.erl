@@ -56,6 +56,7 @@
 -export([
     proxy_bad_status_line/1,
     proxy_status_non_numeric/1,
+    proxy_status_signed/1,
     proxy_deadline_infinity/1,
     proxy_host_charlist/1,
     proxy_host_ip_tuple/1,
@@ -119,6 +120,7 @@ groups() ->
         {edges, [sequence], [
             proxy_bad_status_line,
             proxy_status_non_numeric,
+            proxy_status_signed,
             proxy_deadline_infinity,
             proxy_host_charlist,
             proxy_host_ip_tuple,
@@ -850,6 +852,16 @@ start_raw_proxy(Handler) ->
         {error, timeout}
     end.
 
+-spec connect_with_status_line(binary()) -> {ok, gen_tcp:socket()} | {error, term()}.
+connect_with_status_line(StatusLine) ->
+    {ok, ProxyPort} = start_raw_proxy(fun(Socket) ->
+        {ok, _} = gen_tcp:recv(Socket, 0, 5000),
+        ok = gen_tcp:send(Socket, StatusLine),
+        gen_tcp:close(Socket)
+    end),
+    Opts = #{host => <<"127.0.0.1">>, port => ProxyPort},
+    nhttpc_proxy:connect(<<"127.0.0.1">>, 8080, Opts, 2000).
+
 %%%-----------------------------------------------------------------------------
 %%% PLAN 15 — EDGES
 %%%-----------------------------------------------------------------------------
@@ -868,8 +880,7 @@ proxy_bad_status_line(_Config) ->
     ?assertMatch({error, _}, Result),
     ok.
 
-%% Status code that parses but lies outside the success range — three-byte
-%% non-numeric `0xA` token triggers the `binary_to_integer/1` catch.
+%% A three-byte status token that is not three digits, `0xA`, is a bad status line.
 proxy_status_non_numeric(_Config) ->
     {ok, ProxyPort} = start_raw_proxy(fun(Socket) ->
         {ok, _} = gen_tcp:recv(Socket, 0, 5000),
@@ -879,6 +890,16 @@ proxy_status_non_numeric(_Config) ->
     Opts = #{host => <<"127.0.0.1">>, port => ProxyPort},
     Result = nhttpc_proxy:connect(<<"127.0.0.1">>, 8080, Opts, 2000),
     ?assertMatch({error, _}, Result),
+    ok.
+
+proxy_status_signed(_Config) ->
+    [
+        ?assertEqual(
+            {error, {protocol_error, http1_1, bad_status_line}},
+            connect_with_status_line(Line)
+        )
+     || Line <- [<<"HTTP/1.1 -12 OK\r\n\r\n">>, <<"HTTP/1.1 +20 OK\r\n\r\n">>]
+    ],
     ok.
 
 %% `infinity` timeout drives the `deadline(infinity)` and

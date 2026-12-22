@@ -209,23 +209,13 @@ parse_response(Data) ->
     end.
 
 -spec parse_status(binary()) -> {ok, nhttp_lib:status()} | {error, nhttpc:error()}.
-parse_status(StatusLine) ->
-    case StatusLine of
-        <<"HTTP/1.", _, " ", StatusCode:3/binary, _/binary>> ->
-            try
-                {ok, binary_to_integer(StatusCode)}
-            catch
-                error:badarg -> nhttpc_error:protocol_error(http1_1, bad_status_line)
-            end;
-        <<"HTTP/1.1 ", StatusCode:3/binary, _/binary>> ->
-            try
-                {ok, binary_to_integer(StatusCode)}
-            catch
-                error:badarg -> nhttpc_error:protocol_error(http1_1, bad_status_line)
-            end;
-        _ ->
-            nhttpc_error:protocol_error(http1_1, bad_status_line)
-    end.
+parse_status(<<"HTTP/1.", _, " ", StatusCode:3/binary, _/binary>>) ->
+    case nhttp_msg:is_digits(StatusCode) of
+        true -> {ok, binary_to_integer(StatusCode)};
+        false -> nhttpc_error:protocol_error(http1_1, bad_status_line)
+    end;
+parse_status(_StatusLine) ->
+    nhttpc_error:protocol_error(http1_1, bad_status_line).
 
 -spec parse_status_line(binary()) ->
     {ok, nhttp_lib:status(), binary()} | {error, nhttpc_error:any_reason()}.

@@ -41,6 +41,7 @@
     url_parse_ipv6_default_port/1,
     url_parse_ipv6_explicit_port/1,
     url_parse_ipv6_invalid_port/1,
+    url_parse_signed_port/1,
     url_parse_ipv6_missing_bracket/1,
     url_parse_invalid_authority/1,
     url_parse_query_before_slash/1,
@@ -128,6 +129,7 @@ groups() ->
             url_parse_ipv6_default_port,
             url_parse_ipv6_explicit_port,
             url_parse_ipv6_invalid_port,
+            url_parse_signed_port,
             url_parse_ipv6_missing_bracket,
             url_parse_invalid_authority,
             url_parse_query_before_slash,
@@ -280,6 +282,13 @@ url_parse_ipv6_explicit_port(_Config) ->
 
 url_parse_ipv6_invalid_port(_Config) ->
     ?assertEqual({error, invalid_port}, nhttpc_url:parse_url(<<"http://[::1]:abc/">>)),
+    ok.
+
+url_parse_signed_port(_Config) ->
+    [
+        ?assertEqual({error, invalid_port}, nhttpc_url:parse_url(Url))
+     || Url <- [<<"http://example.com:+80/">>, <<"http://[::1]:+80/">>]
+    ],
     ok.
 
 url_parse_ipv6_missing_bracket(_Config) ->
