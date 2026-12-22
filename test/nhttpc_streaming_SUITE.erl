@@ -38,6 +38,11 @@
     chunked_multi_chunk_happy/1,
     chunked_with_extensions/1,
     chunked_bad_hex_size/1,
+    chunked_negative_size/1,
+    chunked_bad_terminator/1,
+    chunked_bad_terminator_split/1,
+    chunked_with_content_length/1,
+    chunked_size_bws_before_extension/1,
     chunked_split_size_header/1,
     chunked_data_split/1,
     chunked_body_timeout_data/1,
@@ -50,6 +55,7 @@
     cl_premature_close/1,
     cl_body_timeout/1,
     cl_bad_content_length/1,
+    cl_negative_content_length/1,
     cl_zero_length/1,
     cl_exceeds_max_at_headers/1,
     no_cl_not_chunked/1,
@@ -119,6 +125,11 @@ groups() ->
             chunked_multi_chunk_happy,
             chunked_with_extensions,
             chunked_bad_hex_size,
+            chunked_negative_size,
+            chunked_bad_terminator,
+            chunked_bad_terminator_split,
+            chunked_with_content_length,
+            chunked_size_bws_before_extension,
             chunked_split_size_header,
             chunked_data_split,
             chunked_body_timeout_data,
@@ -133,6 +144,7 @@ groups() ->
             cl_premature_close,
             cl_body_timeout,
             cl_bad_content_length,
+            cl_negative_content_length,
             cl_zero_length,
             cl_exceeds_max_at_headers,
             no_cl_not_chunked
@@ -459,8 +471,75 @@ chunked_bad_hex_size(_Config) ->
         <<"ZZ\r\nABCD">>
     ],
     ?assertEqual(
-        {error, {connect_error, closed}}, raw_get([{send, Resp}, close], #{})
+        {error, {protocol_error, http1_1, invalid_chunk_size}},
+        raw_get([{send, Resp}, close], #{})
     ),
+    ok.
+
+chunked_negative_size(_Config) ->
+    Resp = [
+        resp_headers("HTTP/1.1 200 OK", [{"transfer-encoding", "chunked"}]),
+        <<"-a\r\nABCD">>
+    ],
+    ?assertEqual(
+        {error, {protocol_error, http1_1, invalid_chunk_size}},
+        raw_get([{send, Resp}, close], #{})
+    ),
+    ok.
+
+chunked_bad_terminator(_Config) ->
+    Resp = [
+        resp_headers("HTTP/1.1 200 OK", [{"transfer-encoding", "chunked"}]),
+        <<"5\r\nHELLOxx0\r\n\r\n">>
+    ],
+    ?assertEqual(
+        {error, {protocol_error, http1_1, incomplete_chunk}},
+        raw_get([{send, Resp}, close], #{})
+    ),
+    ok.
+
+chunked_bad_terminator_split(_Config) ->
+    Hdr = resp_headers("HTTP/1.1 200 OK", [{"transfer-encoding", "chunked"}]),
+    Steps = [
+        {send, [Hdr, <<"8\r\nAB">>]},
+        {hold, 100},
+        {send, <<"CDEFGHxx0\r\n\r\n">>},
+        close
+    ],
+    ?assertEqual(
+        {error, {protocol_error, http1_1, incomplete_chunk}},
+        raw_get(Steps, #{})
+    ),
+    ok.
+
+chunked_with_content_length(_Config) ->
+    [
+        ?assertEqual(
+            {error, {protocol_error, http1_1, conflicting_framing}},
+            raw_get(
+                [
+                    {send, [
+                        resp_headers("HTTP/1.1 200 OK", [
+                            {"content-length", Length}, {"transfer-encoding", Coding}
+                        ]),
+                        <<"5\r\nHELLO\r\n0\r\n\r\n">>
+                    ]},
+                    close
+                ],
+                #{}
+            )
+        )
+     || {Length, Coding} <- [{"5", "chunked"}, {"0", "chunked"}, {"5", "gzip, chunked"}]
+    ],
+    ok.
+
+chunked_size_bws_before_extension(_Config) ->
+    Resp = [
+        resp_headers("HTTP/1.1 200 OK", [{"transfer-encoding", "chunked"}]),
+        <<"5 \t;name=value\r\nHELLO\r\n0\r\n\r\n">>
+    ],
+    {ok, #{status := 200, body := {fold, Body}}} = raw_get([{send, Resp}, close], #{}),
+    ?assertEqual(<<"HELLO">>, Body),
     ok.
 
 chunked_split_size_header(_Config) ->
@@ -578,9 +657,18 @@ cl_body_timeout(_Config) ->
 
 cl_bad_content_length(_Config) ->
     Hdr = resp_headers("HTTP/1.1 200 OK", [{"content-length", "notanumber"}]),
-    {ok, #{status := 200, body := {fold, Body}}} =
-        raw_get([{send, [Hdr, <<"PAYLOAD">>]}, close], #{}),
-    ?assertEqual(<<"PAYLOAD">>, Body),
+    ?assertEqual(
+        {error, {protocol_error, http1_1, invalid_content_length}},
+        raw_get([{send, [Hdr, <<"PAYLOAD">>]}, close], #{})
+    ),
+    ok.
+
+cl_negative_content_length(_Config) ->
+    Hdr = resp_headers("HTTP/1.1 200 OK", [{"content-length", "-5"}]),
+    ?assertEqual(
+        {error, {protocol_error, http1_1, invalid_content_length}},
+        raw_get([{send, [Hdr, <<"PAYLOAD">>]}, close], #{})
+    ),
     ok.
 
 cl_zero_length(_Config) ->

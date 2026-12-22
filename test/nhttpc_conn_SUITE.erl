@@ -189,7 +189,8 @@
     conn_keep_alive_with_timeout/1,
     conn_keep_alive_multiple_params/1,
     conn_keep_alive_no_timeout/1,
-    conn_keep_alive_invalid_value/1
+    conn_keep_alive_invalid_value/1,
+    conn_keep_alive_negative_timeout/1
 ]).
 
 %% HTTP/2 ping extended tests
@@ -493,7 +494,8 @@ groups() ->
             conn_keep_alive_with_timeout,
             conn_keep_alive_multiple_params,
             conn_keep_alive_no_timeout,
-            conn_keep_alive_invalid_value
+            conn_keep_alive_invalid_value,
+            conn_keep_alive_negative_timeout
         ]},
         {h2_ping_extended, [sequence], [
             conn_h2_ping_basic,
@@ -2942,6 +2944,53 @@ conn_keep_alive_invalid_value(Config) ->
     end,
 
     nhttpc_conn:stop(ConnPid),
+    nhttpc_chaos_server:clear_failure_mode(ServerRef),
+    ok.
+
+%% The idle checks run at 5 s and 10 s for an `idle_timeout` of 8000 ms. A
+%% negative Keep-Alive timeout that counted would close the connection at the
+%% first check; ignored, the connection lives until the second.
+conn_keep_alive_negative_timeout(Config) ->
+    ServerRef = proplists:get_value(chaos_server, Config),
+    Port = nhttpc_chaos_server:get_port(ServerRef),
+    nhttpc_chaos_server:set_failure_mode(ServerRef, {keep_alive_raw, <<"timeout=-5">>}),
+    Start = erlang:monotonic_time(millisecond),
+    {ok, ConnPid} = nhttpc_conn:start_link(#{
+        host => <<"127.0.0.1">>,
+        port => Port,
+        transport => tcp,
+        protocols => [http1_1],
+        request_timeout => 5000,
+        idle_timeout => 8000
+    }),
+    unlink(ConnPid),
+    MRef = monitor(process, ConnPid),
+    {ok, #{version := http1_1}} = nhttpc_conn:info(ConnPid, 5000),
+    Req = #{
+        method => get,
+        path => <<"/test">>,
+        headers => [{<<"host">>, <<"127.0.0.1">>}],
+        body => <<>>
+    },
+    {ok, Ref} = nhttpc_conn:send_async(ConnPid, Req, self()),
+    receive
+        {nhttpc_response, ConnPid, Ref, {ok, #{status := 200}}} -> ok
+    after 5000 ->
+        ct:fail("No response")
+    end,
+    receive
+        {'DOWN', MRef, process, ConnPid, Early} ->
+            ct:fail("connection closed at ~p ms: ~p", [
+                erlang:monotonic_time(millisecond) - Start, Early
+            ])
+    after max(0, Start + 7500 - erlang:monotonic_time(millisecond)) ->
+        ok
+    end,
+    receive
+        {'DOWN', MRef, process, ConnPid, normal} -> ok
+    after 5000 ->
+        ct:fail("connection not closed by the idle timeout")
+    end,
     nhttpc_chaos_server:clear_failure_mode(ServerRef),
     ok.
 

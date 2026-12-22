@@ -246,15 +246,19 @@ parse_ipv6_host_port(Bin, DefaultPort) ->
     end.
 
 -spec parse_port(binary()) -> {ok, inet:port_number()} | error.
+parse_port(<<>>) ->
+    error;
 parse_port(Bin) ->
-    try
-        case binary_to_integer(Bin) of
-            Port when Port >= 1, Port =< 65535 -> {ok, Port};
-            _ -> error
-        end
-    catch
-        error:badarg -> error
+    case nhttp_msg:is_digits(Bin) of
+        true -> port_in_range(binary_to_integer(Bin));
+        false -> error
     end.
+
+-spec port_in_range(non_neg_integer()) -> {ok, inet:port_number()} | error.
+port_in_range(Port) when Port >= 1, Port =< 65535 ->
+    {ok, Port};
+port_in_range(_Port) ->
+    error.
 
 -spec parse_regular_host_port(binary(), inet:port_number()) ->
     {ok, binary(), inet:port_number()} | {error, parse_error()}.

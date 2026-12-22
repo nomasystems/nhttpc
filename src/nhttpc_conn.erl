@@ -3152,11 +3152,10 @@ parse_keep_alive_parts([Part | Rest]) ->
         [Key, Val] ->
             case nhttp_headers:to_lower(string:trim(Key)) of
                 <<"timeout">> ->
-                    try
-                        Seconds = binary_to_integer(string:trim(Val)),
-                        Seconds * 1000
-                    catch
-                        error:badarg -> parse_keep_alive_parts(Rest)
+                    Seconds = string:trim(Val),
+                    case Seconds =/= <<>> andalso nhttp_msg:is_digits(Seconds) of
+                        true -> binary_to_integer(Seconds) * 1000;
+                        false -> parse_keep_alive_parts(Rest)
                     end;
                 _ ->
                     parse_keep_alive_parts(Rest)

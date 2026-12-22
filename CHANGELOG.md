@@ -99,6 +99,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `oneshot` uses only the versions in `versions`. Over TLS, another
   negotiated protocol fails with `{tls_error, {handshake, {alpn, _}}}`.
 - A pooled request honors its own `timeouts.checkout`.
+- HTTP/1.1 and URLs: signed or malformed numbers are refused, or ignored in
+  `Keep-Alive`.
+- HTTP/1.1: malformed response framing with `body_to` returns a protocol
+  error instead of crashing the caller.
 
 ## [1.3.0] - 2026-12-02
 
