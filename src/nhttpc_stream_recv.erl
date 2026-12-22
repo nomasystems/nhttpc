@@ -210,6 +210,7 @@ parse_h1_stream_headers(Socket, Buffer, StreamOpts, Timeout, BodyTimeout) ->
             case invoke_on_headers(Status, Headers, StreamOpts) of
                 continue ->
                     maybe
+                        ok ?= check_framing(Headers),
                         {ok, ContentLength} ?= get_content_length(Headers),
                         IsChunked = is_chunked_transfer(Headers),
                         ContentEncoding = nhttpc_request:get_content_encoding(Headers),
@@ -259,9 +260,8 @@ recv_h1_chunk_data(Socket, Buffer, ChunkSize, StreamOpts, Timeout, Enc, Download
     case nhttp_sock:recv(Socket, 0, Timeout) of
         {ok, Data} ->
             NewBuffer = <<Buffer/binary, Data/binary>>,
-            case byte_size(NewBuffer) >= ChunkSize + 2 of
-                true ->
-                    <<Chunk:ChunkSize/binary, "\r\n", Rest/binary>> = NewBuffer,
+            case NewBuffer of
+                <<Chunk:ChunkSize/binary, "\r\n", Rest/binary>> ->
                     DecompressedChunk = maybe_decompress_chunk(Chunk, Enc),
                     NewDownloaded = Downloaded + byte_size(DecompressedChunk),
                     case invoke_on_data(DecompressedChunk, Acc, NewDownloaded, Total, StreamOpts) of
@@ -272,7 +272,9 @@ recv_h1_chunk_data(Socket, Buffer, ChunkSize, StreamOpts, Timeout, Enc, Download
                         {stop, Reason, FinalAcc} ->
                             nhttp_error:stream_stopped(Reason, FinalAcc)
                     end;
-                false ->
+                _ when byte_size(NewBuffer) >= ChunkSize + 2 ->
+                    nhttpc_error:from_h1(incomplete_chunk);
+                _ ->
                     recv_h1_chunk_data(
                         Socket,
                         NewBuffer,
@@ -444,22 +446,33 @@ stream_h1_chunked(Socket, Buffer, StreamOpts, Timeout, Enc, Downloaded, Total, A
     case parse_chunk_size(Buffer) of
         {ok, 0, _Rest} ->
             invoke_on_complete(Acc, StreamOpts);
-        {ok, ChunkSize, Rest} when byte_size(Rest) >= ChunkSize + 2 ->
-            <<Chunk:ChunkSize/binary, "\r\n", NewBuffer/binary>> = Rest,
-            DecompressedChunk = maybe_decompress_chunk(Chunk, Enc),
-            NewDownloaded = Downloaded + byte_size(DecompressedChunk),
-            case invoke_on_data(DecompressedChunk, Acc, NewDownloaded, Total, StreamOpts) of
-                {continue, NewAcc} ->
-                    stream_h1_chunked(
-                        Socket, NewBuffer, StreamOpts, Timeout, Enc, NewDownloaded, Total, NewAcc
-                    );
-                {stop, Reason, FinalAcc} ->
-                    nhttp_error:stream_stopped(Reason, FinalAcc)
-            end;
         {ok, ChunkSize, Rest} ->
-            recv_h1_chunk_data(
-                Socket, Rest, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc
-            );
+            case Rest of
+                <<Chunk:ChunkSize/binary, "\r\n", NewBuffer/binary>> ->
+                    DecompressedChunk = maybe_decompress_chunk(Chunk, Enc),
+                    NewDownloaded = Downloaded + byte_size(DecompressedChunk),
+                    case invoke_on_data(DecompressedChunk, Acc, NewDownloaded, Total, StreamOpts) of
+                        {continue, NewAcc} ->
+                            stream_h1_chunked(
+                                Socket,
+                                NewBuffer,
+                                StreamOpts,
+                                Timeout,
+                                Enc,
+                                NewDownloaded,
+                                Total,
+                                NewAcc
+                            );
+                        {stop, Reason, FinalAcc} ->
+                            nhttp_error:stream_stopped(Reason, FinalAcc)
+                    end;
+                _ when byte_size(Rest) >= ChunkSize + 2 ->
+                    nhttpc_error:from_h1(incomplete_chunk);
+                _ ->
+                    recv_h1_chunk_data(
+                        Socket, Rest, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc
+                    )
+            end;
         need_more ->
             case nhttp_sock:recv(Socket, 0, Timeout) of
                 {ok, Data} ->
@@ -645,6 +658,20 @@ send_window_updates(Socket, Frames) ->
 %%%-----------------------------------------------------------------------------
 %% INTERNAL: STREAMING HELPERS
 %%%-----------------------------------------------------------------------------
+-doc """
+Refuse a response that has both `Transfer-Encoding` and `Content-Length`, as
+`nhttp_h1` does. RFC 9112 Section 6.3 treats the pair as a possible attack.
+""".
+-spec check_framing(nhttp_lib:headers()) -> ok | {error, nhttpc:error()}.
+check_framing(Headers) ->
+    case
+        nhttp_headers:has(<<"transfer-encoding">>, Headers) andalso
+            nhttp_headers:has(<<"content-length">>, Headers)
+    of
+        true -> nhttpc_error:from_h1(conflicting_framing);
+        false -> ok
+    end.
+
 -spec get_content_length(nhttp_lib:headers()) ->
     {ok, non_neg_integer() | undefined} | {error, nhttpc:error()}.
 get_content_length(Headers) ->

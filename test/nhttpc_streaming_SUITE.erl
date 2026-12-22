@@ -39,6 +39,9 @@
     chunked_with_extensions/1,
     chunked_bad_hex_size/1,
     chunked_negative_size/1,
+    chunked_bad_terminator/1,
+    chunked_bad_terminator_split/1,
+    chunked_with_content_length/1,
     chunked_size_bws_before_extension/1,
     chunked_split_size_header/1,
     chunked_data_split/1,
@@ -123,6 +126,9 @@ groups() ->
             chunked_with_extensions,
             chunked_bad_hex_size,
             chunked_negative_size,
+            chunked_bad_terminator,
+            chunked_bad_terminator_split,
+            chunked_with_content_length,
             chunked_size_bws_before_extension,
             chunked_split_size_header,
             chunked_data_split,
@@ -479,6 +485,52 @@ chunked_negative_size(_Config) ->
         {error, {protocol_error, http1_1, invalid_chunk_size}},
         raw_get([{send, Resp}, close], #{})
     ),
+    ok.
+
+chunked_bad_terminator(_Config) ->
+    Resp = [
+        resp_headers("HTTP/1.1 200 OK", [{"transfer-encoding", "chunked"}]),
+        <<"5\r\nHELLOxx0\r\n\r\n">>
+    ],
+    ?assertEqual(
+        {error, {protocol_error, http1_1, incomplete_chunk}},
+        raw_get([{send, Resp}, close], #{})
+    ),
+    ok.
+
+chunked_bad_terminator_split(_Config) ->
+    Hdr = resp_headers("HTTP/1.1 200 OK", [{"transfer-encoding", "chunked"}]),
+    Steps = [
+        {send, [Hdr, <<"8\r\nAB">>]},
+        {hold, 100},
+        {send, <<"CDEFGHxx0\r\n\r\n">>},
+        close
+    ],
+    ?assertEqual(
+        {error, {protocol_error, http1_1, incomplete_chunk}},
+        raw_get(Steps, #{})
+    ),
+    ok.
+
+chunked_with_content_length(_Config) ->
+    [
+        ?assertEqual(
+            {error, {protocol_error, http1_1, conflicting_framing}},
+            raw_get(
+                [
+                    {send, [
+                        resp_headers("HTTP/1.1 200 OK", [
+                            {"content-length", Length}, {"transfer-encoding", Coding}
+                        ]),
+                        <<"5\r\nHELLO\r\n0\r\n\r\n">>
+                    ]},
+                    close
+                ],
+                #{}
+            )
+        )
+     || {Length, Coding} <- [{"5", "chunked"}, {"0", "chunked"}, {"5", "gzip, chunked"}]
+    ],
     ok.
 
 chunked_size_bws_before_extension(_Config) ->
