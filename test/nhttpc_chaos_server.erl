@@ -49,6 +49,7 @@
     | {keep_alive, pos_integer(), pos_integer()}
     | keep_alive_no_timeout
     | keep_alive_invalid
+    | {keep_alive_raw, binary()}
     | keep_alive_empty
     | keep_alive_malformed
     | keep_alive_whitespace.
@@ -303,7 +304,9 @@ apply_failure(keep_alive_no_timeout, Req, StateTable) ->
     keep_alive_response_no_timeout(Req, StateTable);
 apply_failure(keep_alive_invalid, Req, StateTable) ->
     %% Return response with invalid Keep-Alive header
-    keep_alive_response_invalid(Req, StateTable);
+    keep_alive_response_raw(Req, StateTable, <<"garbage-invalid-value">>);
+apply_failure({keep_alive_raw, Value}, Req, StateTable) ->
+    keep_alive_response_raw(Req, StateTable, Value);
 apply_failure(keep_alive_empty, Req, StateTable) ->
     %% Return response with empty Keep-Alive header
     keep_alive_response_empty(Req, StateTable);
@@ -384,9 +387,9 @@ keep_alive_response_no_timeout(#{method := Method, path := Path}, StateTable) ->
     },
     {reply, Resp, StateTable}.
 
--spec keep_alive_response_invalid(nhttp_lib:request(), ets:tid()) ->
+-spec keep_alive_response_raw(nhttp_lib:request(), ets:tid(), binary()) ->
     {reply, nhttp_lib:response(), ets:tid()}.
-keep_alive_response_invalid(#{method := Method, path := Path}, StateTable) ->
+keep_alive_response_raw(#{method := Method, path := Path}, StateTable, KeepAlive) ->
     [{request_count, Count}] = ets:lookup(StateTable, request_count),
     MethodBin =
         case Method of
@@ -406,7 +409,7 @@ keep_alive_response_invalid(#{method := Method, path := Path}, StateTable) ->
         headers => [
             {<<"content-type">>, <<"text/plain">>},
             {<<"connection">>, <<"keep-alive">>},
-            {<<"keep-alive">>, <<"garbage-invalid-value">>}
+            {<<"keep-alive">>, KeepAlive}
         ],
         body => Body
     },
