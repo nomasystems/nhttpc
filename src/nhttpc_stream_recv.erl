@@ -419,6 +419,13 @@ stream_h1_body(
     term()
 ) ->
     {ok, term()} | {error, nhttpc_error:any_reason()}.
+stream_h1_chunk(Socket, Buffer, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc) when
+    byte_size(Buffer) < ChunkSize + 2
+->
+    %% Match only a complete chunk: a match makes the next append copy the whole buffer.
+    recv_h1_chunk_data(
+        Socket, Buffer, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc
+    );
 stream_h1_chunk(Socket, Buffer, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc) ->
     case Buffer of
         <<Chunk:ChunkSize/binary, "\r\n", Rest/binary>> ->
@@ -432,12 +439,8 @@ stream_h1_chunk(Socket, Buffer, ChunkSize, StreamOpts, Timeout, Enc, Downloaded,
                 {stop, Reason, FinalAcc} ->
                     nhttp_error:stream_stopped(Reason, FinalAcc)
             end;
-        _ when byte_size(Buffer) >= ChunkSize + 2 ->
-            nhttpc_error:from_h1(incomplete_chunk);
         _ ->
-            recv_h1_chunk_data(
-                Socket, Buffer, ChunkSize, StreamOpts, Timeout, Enc, Downloaded, Total, Acc
-            )
+            nhttpc_error:from_h1(incomplete_chunk)
     end.
 
 -spec stream_h1_chunked(
