@@ -73,6 +73,15 @@ rule.
 
 -type transport() :: tcp | quic.
 
+-type check(Detail) :: ok | {error, {invalid_opts, Detail}}.
+
+-type alt_svc_refusal() ::
+    alt_svc_outside_pools
+    | alt_svc_without_tcp_version
+    | alt_svc_with_tcp_version_first
+    | alt_svc_with_proxy
+    | alt_svc_with_verify_none.
+
 %%%-----------------------------------------------------------------------------
 %% MACROS
 %%%-----------------------------------------------------------------------------
@@ -109,17 +118,14 @@ unknown keys or invalid cookie-jar values.
 """.
 -spec normalize(map()) -> {ok, nhttpc:opts()} | {error, {invalid_opts, term()}}.
 normalize(Opts) when is_map(Opts) ->
-    try
-        ok = validate_keys(Opts, request_keys()),
-        ok = validate_cookie_jar(Opts),
-        ok = validate_versions_order(Opts),
-        ok = validate_http3(request, Opts),
-        ok = validate_http3_tls(Opts),
-        ok = throw_invalid(validate_tls_versions(Opts)),
+    maybe
+        ok ?= validate_keys(Opts, request_keys()),
+        ok ?= validate_cookie_jar(Opts),
+        ok ?= validate_versions_order(Opts),
+        ok ?= validate_http3(request, Opts),
+        ok ?= validate_http3_tls(Opts),
+        ok ?= validate_tls_versions(Opts),
         {ok, Opts}
-    catch
-        throw:{invalid_opts, _} = Reason ->
-            {error, Reason}
     end;
 normalize(_Other) ->
     {error, {invalid_opts, not_a_map}}.
@@ -131,19 +137,16 @@ pool-specific whitelist (`host`, `port`, `size`, …).
 -spec normalize_pool(map()) ->
     {ok, nhttpc:pool_opts()} | {error, {invalid_opts, term()}}.
 normalize_pool(Opts) when is_map(Opts) ->
-    try
-        ok = validate_keys(Opts, pool_keys()),
-        ok = validate_stream_selection(Opts),
-        ok = validate_max_streams_per_connection(Opts),
-        ok = validate_send_queue_bounds(Opts),
-        ok = validate_versions_order(Opts),
-        ok = validate_http3(pool, Opts),
-        ok = validate_http3_tls(Opts),
-        ok = throw_invalid(validate_tls_versions(Opts)),
+    maybe
+        ok ?= validate_keys(Opts, pool_keys()),
+        ok ?= validate_stream_selection(Opts),
+        ok ?= validate_max_streams_per_connection(Opts),
+        ok ?= validate_send_queue_bounds(Opts),
+        ok ?= validate_versions_order(Opts),
+        ok ?= validate_http3(pool, Opts),
+        ok ?= validate_http3_tls(Opts),
+        ok ?= validate_tls_versions(Opts),
         {ok, Opts}
-    catch
-        throw:{invalid_opts, _} = Reason ->
-            {error, Reason}
     end;
 normalize_pool(_Other) ->
     {error, {invalid_opts, not_a_map}}.
@@ -346,19 +349,13 @@ alpn(Versions) ->
 %%%-----------------------------------------------------------------------------
 %% INTERNAL — VALIDATION
 %%%-----------------------------------------------------------------------------
--spec validate_cookie_jar(map()) -> ok.
+-spec validate_cookie_jar(map()) -> check({bad_cookie_jar, term()}).
 validate_cookie_jar(#{cookie_jar := Jar}) when is_reference(Jar) ->
     ok;
 validate_cookie_jar(#{cookie_jar := Other}) ->
-    throw({invalid_opts, {bad_cookie_jar, Other}});
+    {error, {invalid_opts, {bad_cookie_jar, Other}}};
 validate_cookie_jar(_Opts) ->
     ok.
-
--spec throw_invalid(ok | {error, {invalid_opts, term()}}) -> ok.
-throw_invalid(ok) ->
-    ok;
-throw_invalid({error, {invalid_opts, _} = Reason}) ->
-    throw(Reason).
 
 -spec check_tls_versions(term()) -> ok | {error, {invalid_opts, {bad_tls_versions, term()}}}.
 check_tls_versions([_ | _] = Versions) ->
@@ -387,10 +384,10 @@ Refuse `versions` that put `http3` between two TCP versions with
 the server picks one of them by ALPN (RFC 7301 Section 3.2), so no TCP
 version can be tried after QUIC on its own.
 """.
--spec validate_versions_order(map()) -> ok.
+-spec validate_versions_order(map()) -> check(interleaved_versions).
 validate_versions_order(Opts) ->
     case transports(Opts) of
-        [_, _, _ | _] -> throw({invalid_opts, interleaved_versions});
+        [_, _, _ | _] -> {error, {invalid_opts, interleaved_versions}};
         _Transports -> ok
     end.
 
@@ -411,48 +408,56 @@ it keeps:
   assurances that the alternative is valid for the origin, which a
   certificate check gives (RFC 7838 Section 2.1).
 """.
--spec validate_http3(request | pool, map()) -> ok.
+-spec validate_http3(request | pool, map()) ->
+    check({bad_http3, term()} | http3_not_in_versions | alt_svc_refusal()).
 validate_http3(Kind, #{http3 := Mode} = Opts) ->
-    ok = check_http3_mode(Mode),
-    ok = check_http3_listed(Opts),
-    check_alt_svc(Kind, Mode, Opts);
+    maybe
+        ok ?= check_http3_mode(Mode),
+        ok ?= check_http3_listed(Opts),
+        check_alt_svc(Kind, Mode, Opts)
+    end;
 validate_http3(_Kind, _Opts) ->
     ok.
 
--spec check_http3_mode(term()) -> ok.
+-spec check_http3_mode(term()) -> check({bad_http3, term()}).
 check_http3_mode(direct) -> ok;
 check_http3_mode(alt_svc) -> ok;
-check_http3_mode(Other) -> throw({invalid_opts, {bad_http3, Other}}).
+check_http3_mode(Other) -> {error, {invalid_opts, {bad_http3, Other}}}.
 
--spec check_http3_listed(map()) -> ok.
+-spec check_http3_listed(map()) -> check(http3_not_in_versions).
 check_http3_listed(Opts) ->
     case lists:member(http3, versions(Opts)) of
         true -> ok;
-        false -> throw({invalid_opts, http3_not_in_versions})
+        false -> {error, {invalid_opts, http3_not_in_versions}}
     end.
 
--spec check_alt_svc(request | pool, nhttpc:http3_mode(), map()) -> ok.
+-spec check_alt_svc(request | pool, nhttpc:http3_mode(), map()) -> check(alt_svc_refusal()).
 check_alt_svc(_Kind, direct, _Opts) ->
     ok;
 check_alt_svc(request, alt_svc, _Opts) ->
-    throw({invalid_opts, alt_svc_outside_pools});
+    {error, {invalid_opts, alt_svc_outside_pools}};
 check_alt_svc(pool, alt_svc, Opts) ->
-    ok = check_alt_svc_transports(transports(Opts)),
-    ok = check_alt_svc_proxy(Opts),
-    check_alt_svc_verify(tls(Opts)).
+    maybe
+        ok ?= check_alt_svc_transports(transports(Opts)),
+        ok ?= check_alt_svc_proxy(Opts),
+        check_alt_svc_verify(tls(Opts))
+    end.
 
--spec check_alt_svc_transports([transport()]) -> ok.
+-spec check_alt_svc_transports([transport()]) ->
+    check(alt_svc_without_tcp_version | alt_svc_with_tcp_version_first).
 check_alt_svc_transports([quic, tcp]) -> ok;
-check_alt_svc_transports([quic]) -> throw({invalid_opts, alt_svc_without_tcp_version});
-check_alt_svc_transports([tcp, quic]) -> throw({invalid_opts, alt_svc_with_tcp_version_first}).
+check_alt_svc_transports([quic]) -> {error, {invalid_opts, alt_svc_without_tcp_version}};
+check_alt_svc_transports([tcp, quic]) -> {error, {invalid_opts, alt_svc_with_tcp_version_first}}.
 
--spec check_alt_svc_proxy(map()) -> ok.
-check_alt_svc_proxy(#{proxy := _Proxy}) -> throw({invalid_opts, alt_svc_with_proxy});
+-spec check_alt_svc_proxy(map()) -> check(alt_svc_with_proxy).
+check_alt_svc_proxy(#{proxy := _Proxy}) -> {error, {invalid_opts, alt_svc_with_proxy}};
 check_alt_svc_proxy(#{}) -> ok.
 
--spec check_alt_svc_verify(map() | undefined) -> ok.
-check_alt_svc_verify(#{verify := verify_none}) -> throw({invalid_opts, alt_svc_with_verify_none});
-check_alt_svc_verify(_Tls) -> ok.
+-spec check_alt_svc_verify(map() | undefined) -> check(alt_svc_with_verify_none).
+check_alt_svc_verify(#{verify := verify_none}) ->
+    {error, {invalid_opts, alt_svc_with_verify_none}};
+check_alt_svc_verify(_Tls) ->
+    ok.
 
 -doc """
 Refuse the `tls` keys that a QUIC connect cannot honor when `versions`
@@ -461,16 +466,25 @@ takes the server name and the host name check from the connect host.
 `versions` and `alpn_advertised_protocols` pass, because QUIC fixes
 TLS 1.3 and the `h3` token, and a TCP connect still uses them.
 """.
--spec validate_http3_tls(map()) -> ok.
+-spec validate_http3_tls(map()) -> check({http3_tls_option, atom()}).
 validate_http3_tls(#{versions := Versions, tls := Tls}) when is_map(Tls) ->
     case lists:member(http3, Versions) of
-        true -> lists:foreach(fun(Key) -> refuse_http3_tls_key(Key, Tls) end, maps:keys(Tls));
+        true -> refuse_http3_tls_keys(maps:keys(Tls), Tls);
         false -> ok
     end;
 validate_http3_tls(_Opts) ->
     ok.
 
--spec refuse_http3_tls_key(atom(), map()) -> ok.
+-spec refuse_http3_tls_keys([atom()], map()) -> check({http3_tls_option, atom()}).
+refuse_http3_tls_keys([Key | Rest], Tls) ->
+    maybe
+        ok ?= refuse_http3_tls_key(Key, Tls),
+        refuse_http3_tls_keys(Rest, Tls)
+    end;
+refuse_http3_tls_keys([], _Tls) ->
+    ok.
+
+-spec refuse_http3_tls_key(atom(), map()) -> check({http3_tls_option, atom()}).
 refuse_http3_tls_key(extra, #{extra := []}) ->
     ok;
 refuse_http3_tls_key(Key, _Tls) when
@@ -482,48 +496,54 @@ refuse_http3_tls_key(Key, _Tls) when
     Key =:= supported_groups;
     Key =:= extra
 ->
-    throw({invalid_opts, {http3_tls_option, Key}});
+    {error, {invalid_opts, {http3_tls_option, Key}}};
 refuse_http3_tls_key(_Key, _Tls) ->
     ok.
 
--spec validate_keys(map(), [atom()]) -> ok.
+-spec validate_keys(map(), [atom()]) -> check({unknown, term()}).
 validate_keys(Opts, Allowed) ->
-    maps:foreach(
-        fun(Key, _) ->
-            case lists:member(Key, Allowed) of
-                true -> ok;
-                false -> throw({invalid_opts, {unknown, Key}})
-            end
-        end,
-        Opts
-    ).
+    check_keys(maps:next(maps:iterator(Opts)), Allowed).
 
--spec validate_max_streams_per_connection(map()) -> ok.
+-spec check_keys({term(), term(), maps:iterator()} | none, [atom()]) -> check({unknown, term()}).
+check_keys({Key, _Value, Iterator}, Allowed) ->
+    case lists:member(Key, Allowed) of
+        true -> check_keys(maps:next(Iterator), Allowed);
+        false -> {error, {invalid_opts, {unknown, Key}}}
+    end;
+check_keys(none, _Allowed) ->
+    ok.
+
+-spec validate_max_streams_per_connection(map()) ->
+    check({bad_max_streams_per_connection, term()}).
 validate_max_streams_per_connection(#{max_streams_per_connection := N}) when
     is_integer(N), N > 0, N =< ?MAX_STREAMS_PER_CONNECTION_BOUND
 ->
     ok;
 validate_max_streams_per_connection(#{max_streams_per_connection := Other}) ->
-    throw({invalid_opts, {bad_max_streams_per_connection, Other}});
+    {error, {invalid_opts, {bad_max_streams_per_connection, Other}}};
 validate_max_streams_per_connection(_Opts) ->
     ok.
 
--spec validate_send_queue_bounds(map()) -> ok.
+-spec validate_send_queue_bounds(map()) -> check({bad_send_queue_bound, atom(), term()}).
 validate_send_queue_bounds(Opts) ->
-    maps:foreach(
-        fun
-            (_Key, infinity) -> ok;
-            (_Key, N) when is_integer(N), N > 0 -> ok;
-            (Key, Other) -> throw({invalid_opts, {bad_send_queue_bound, Key, Other}})
-        end,
-        send_queue_bounds(Opts)
-    ).
+    check_send_queue_bounds(maps:next(maps:iterator(send_queue_bounds(Opts)))).
 
--spec validate_stream_selection(map()) -> ok.
+-spec check_send_queue_bounds({atom(), term(), maps:iterator()} | none) ->
+    check({bad_send_queue_bound, atom(), term()}).
+check_send_queue_bounds({_Key, infinity, Iterator}) ->
+    check_send_queue_bounds(maps:next(Iterator));
+check_send_queue_bounds({_Key, N, Iterator}) when is_integer(N), N > 0 ->
+    check_send_queue_bounds(maps:next(Iterator));
+check_send_queue_bounds({Key, Other, _Iterator}) ->
+    {error, {invalid_opts, {bad_send_queue_bound, Key, Other}}};
+check_send_queue_bounds(none) ->
+    ok.
+
+-spec validate_stream_selection(map()) -> check({bad_stream_selection, term()}).
 validate_stream_selection(#{stream_selection := S}) when S =:= pack; S =:= spread ->
     ok;
 validate_stream_selection(#{stream_selection := Other}) ->
-    throw({invalid_opts, {bad_stream_selection, Other}});
+    {error, {invalid_opts, {bad_stream_selection, Other}}};
 validate_stream_selection(_Opts) ->
     ok.
 
