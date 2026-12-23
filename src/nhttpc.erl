@@ -1791,11 +1791,7 @@ close(#{pid := Pid}) when is_pid(Pid) ->
             ok;
         true ->
             MRef = monitor(process, Pid),
-            try
-                nhttpc_conn:stop(Pid)
-            catch
-                _:_ -> ok
-            end,
+            ok = nhttpc_conn:stop(Pid),
             receive
                 {'DOWN', MRef, process, _, _} -> ok
             after 5000 ->
@@ -1890,11 +1886,7 @@ open_connection(Module, ConnOpts) ->
                         {ok, #{pid => Pid, version => Version, peer => Peer}};
                     {error, Reason} ->
                         unlink(Pid),
-                        try
-                            Module:stop(Pid)
-                        catch
-                            _:_ -> ok
-                        end,
+                        ok = Module:stop(Pid),
                         receive
                             {'EXIT', Pid, _} -> ok
                         after 0 -> ok
