@@ -941,23 +941,9 @@ terminate(Reason, #state{ref = Ref, connections = Conns, conn_ets = ConnEts}) ->
         undefined ->
             ok;
         _ ->
-            try
-                ets:delete(ConnEts)
-            catch
-                _:_ -> ok
-            end
+            true = ets:delete(ConnEts)
     end,
-    maps:foreach(
-        fun(_Pid, Info) ->
-            try
-                stop_connection(Info)
-            catch
-                _:_ -> ok
-            end
-        end,
-        Conns
-    ),
-    ok.
+    maps:foreach(fun(_Pid, Info) -> ok = stop_connection(Info) end, Conns).
 
 %%%-----------------------------------------------------------------------------
 %% INTERNAL: CHECKOUT/CHECKIN
